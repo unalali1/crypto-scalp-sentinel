@@ -139,8 +139,9 @@ class BinanceClient:
                 self._cache.pop(key, None)
             raise DataPending(symbol, timeframe,
                               now_ms - (int(bars[-1][6]) + 1) if bars else None, len(bars))
-        if any(int(b[0]) - int(a[0]) != duration for a, b in zip(bars, bars[1:])):
-            raise BinanceError(f"{symbol} noncontiguous {timeframe}")
+        if (any(int(b[0]) - int(a[0]) != duration for a, b in zip(bars, bars[1:]))
+                or any(int(r[0])%duration or int(r[6])+1!=int(r[0])+duration for r in bars)):
+            raise BinanceError(f"{symbol} noncontiguous or invalid close boundary {timeframe}")
         for bar in bars:
             o, h, l, c, v = map(float, bar[1:6])
             if not all(isfinite(x) for x in (o, h, l, c, v)) or l <= 0 or v < 0 or not l <= min(o, c) <= max(o, c) <= h:
@@ -149,7 +150,7 @@ class BinanceClient:
 
     def hourly_candles(self, symbol, now_ms):
         """Fetch and validate the latest fully closed 1h candles (cached hourly)."""
-        return self._closed_candles(symbol, "1h", 3_600_000, now_ms, limit=120)
+        return self._closed_candles(symbol, "1h", 3_600_000, now_ms, limit=301)
 
     def premium_index_map(self, now_ms):
         """Fetch funding rate and mark-vs-index premium for all USD-M perpetuals once per 5m."""
@@ -187,7 +188,8 @@ class BinanceClient:
     def context_candles(self, symbol, timeframe, now_ms):
         """Fetch and validate the latest fully closed 4h or UTC daily candle."""
         durations = {"4h": 14400000, "1d": 86400000}
-        return self._closed_candles(symbol, timeframe, durations[timeframe], now_ms, limit=140)
+        return self._closed_candles(symbol, timeframe, durations[timeframe], now_ms,
+                                    limit=301 if timeframe=="4h" else 221)
 
     def snapshot(self, symbol, now_ms):
         durations = {"1m":60000,"5m":300000,"15m":900000,"1h":3600000,"4h":14400000,"1d":86400000,"1w":604800000}
@@ -201,7 +203,7 @@ class BinanceClient:
             req = {
                 tf: pool.submit(self.cached, (symbol,tf), buckets[tf],
                     "/fapi/v1/klines",symbol=symbol,interval=tf,
-                    limit=300 if tf in ("1h","4h") else 220 if tf in ("1d","1w") else 140)
+                    limit=301 if tf in ("1h","4h") else 221 if tf in ("1d","1w") else 140)
                 for tf,duration in durations.items()
             }
             req["1M"] = pool.submit(self.cached, (symbol,"1M"), month_bucket,
