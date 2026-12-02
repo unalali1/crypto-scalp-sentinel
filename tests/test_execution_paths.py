@@ -14,6 +14,45 @@ def versioned(side="LONG", status="OPEN"):
 
 
 class ExecutionPathTests(unittest.TestCase):
+    def test_equivalent_paths_merge_preserving_marginal_excursions(self):
+        from scalp_sentinel.execution_paths import Path, merge_equivalent_paths
+        paths={Path("OPEN",60000,mfe=1.0,mae=.1),
+               Path("OPEN",60000,mfe=.5,mae=.4),
+               Path("OPEN",120000,mfe=.7,mae=.2)}
+        merged=merge_equivalent_paths(paths)
+        self.assertEqual(len(merged),2)
+        p=next(x for x in merged if x.filled==60000)
+        self.assertEqual((p.mfe,p.mfe_upper,p.mae,p.mae_upper),(.5,1.0,.1,.4))
+
+    def test_long_hold_does_not_accumulate_duplicate_execution_states(self):
+        import time
+        t=versioned()
+        t["journal_json"]["max_hold_ms"]=121*MINUTE
+        bars=[bar(1,100.5,101.2,100.05,101.1)]
+        bars += [bar(i,100.7,100.9,100.4,100.7) for i in range(2,122)]
+        started=time.monotonic()
+        out=advance_trade(t,bars)
+        elapsed=time.monotonic()-started
+        self.assertLessEqual(len(out["journal_json"]["execution_paths"]),2)
+        self.assertLess(elapsed,3.0)
+        print(f"path_load_fixture bars={len(bars)} elapsed_seconds={elapsed:.6f} paths={len(out['journal_json']['execution_paths'])}")
+
+    def test_silent_paired_path_shadow_is_idempotent_and_preserves_parent(self):
+        from types import SimpleNamespace
+        from scalp_sentinel.journal import Journal
+        signal=SimpleNamespace(symbol="TEST",side="LONG",entry=100,stop=99,
+                               tp1=101,tp2=101.8,strategy_version="pro-sfp-v2",
+                               setup_id="fixture",journal={"entry_mode":"passive_limit"})
+        j=Journal()
+        self.assertTrue(j.add_path_shadow("standard-pro-v2",signal,60000))
+        self.assertFalse(j.add_path_shadow("standard-pro-v2",signal,60000))
+        self.assertEqual(len(j.memory_trades),1)
+        p=j.memory_trades[0]["journal_json"]
+        self.assertEqual(p["execution_version"],VERSION)
+        self.assertEqual(p["notification_policy"],"silent-path-v3")
+        self.assertNotIn("execution_version",signal.journal)
+        self.assertEqual(j.memory_trades[0]["cohort"],"standard-pro-v2-path-v3")
+
     def test_partial_gap_and_restart_both_directions(self):
         for side,first,second,expected in (
             ("LONG",bar(1,100.5,101.2,100.05,101.1),bar(2,96,96.2,95.8,96.1),-1.1292),
