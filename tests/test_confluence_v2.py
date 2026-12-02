@@ -71,6 +71,23 @@ class ConfluenceV2(unittest.TestCase):
         c=detect_price_zones("TEST",modified,"0.01",asof_ms=NOW)
         self.assertFalse(any("4H Fib" in source for z in c for source in z["sources"]))
 
+    def test_context_response_horizons_closed_missing_and_short_mirror(self):
+        from scalp_sentinel.confluence import context_response
+        start=NOW+H
+        rows=bars(H,24,start+24*H,price=102)
+        a={"detected_ms":NOW+1000,"context_details":{"price":100,"atr1h":2,"side":"LONG"}}
+        response=context_response(a,rows,start+4*H)
+        self.assertEqual(response["start_ms"],start)
+        self.assertEqual(response["horizons"]["1"]["directional_close_atr"],1)
+        self.assertEqual(response["horizons"]["4"]["favorable_excursion_atr"],2)
+        self.assertEqual(response["horizons"]["24"]["status"],"not_mature")
+        a["context_details"]["side"]="SHORT"
+        short=context_response(a,rows,start+24*H)
+        self.assertEqual(short["horizons"]["24"]["directional_close_atr"],-1)
+        self.assertEqual(short["horizons"]["24"]["adverse_excursion_atr"],2)
+        missing=context_response(a,rows[:1]+rows[2:],start+24*H)
+        self.assertEqual(missing["horizons"]["4"]["status"],"missing_or_invalid_history")
+
     def test_distant_observation_rearms_and_near_quote_does_not(self):
         zone=dict(alert_id="TEST:4h:LONG:1",symbol="TEST",timeframe="4h",side="LONG",
                   zone_low=99,zone_high=101,atr=2,indicators=["RSI","MACD"])
