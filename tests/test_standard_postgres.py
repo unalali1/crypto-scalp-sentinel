@@ -156,6 +156,25 @@ class PostgresForward(unittest.TestCase):
         r2.storage.conn.commit()
         self.assertEqual(count,1)
 
+    def test_cohort_study_reads_outcome_and_ledger_in_read_only_transaction(self):
+        from scalp_sentinel.cohort_study import read_study_inputs
+        from test_cohort_study import plan, START, HORIZON, VERSIONS
+        c=self.storage(); j=Journal(c.conn)
+        sig=signal(); prepare(sig,snap()['book'],NOW,settings())
+        sig.journal.update(VERSIONS,paired_opportunity_id="paired-fixture")
+        self.assertTrue(j.record_pro_idea("A",sig,START,False))
+        reader=psycopg.connect(self.dsn)
+        try:
+            reader.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            self.assertEqual(reader.execute("SHOW transaction_read_only").fetchone()[0],"on")
+            trades,events=read_study_inputs(reader,plan())
+            self.assertEqual(len(trades),1)
+            self.assertEqual(len(events),1)
+            self.assertEqual(trades[0]["journal_json"]["paired_opportunity_id"],"paired-fixture")
+            self.assertEqual(events[0]["details"]["paired_opportunity_id"],"paired-fixture")
+        finally:
+            reader.close()
+
     def test_opportunity_ledger_preserves_distinct_strategies_and_stages(self):
         c=self.storage(); j=Journal(c.conn)
         a=signal(); b=copy.deepcopy(a)
