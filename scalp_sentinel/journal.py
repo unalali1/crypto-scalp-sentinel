@@ -507,6 +507,41 @@ class Journal:
             self.conn.rollback()
             raise
 
+    def recover_pro_notification_intents(self, now_ms):
+        """Call only after obtaining the exclusive worker lock on startup.
+
+        No queued or interrupted notification is resent automatically.
+        Preserve the paper outcome and distinguish never attempted from
+        a possibly delivered request.
+        """
+        if self.conn is None:
+            return 0
+        try:
+            rows=self.conn.execute("""UPDATE scalp_setup_claims
+                SET delivery=CASE delivery WHEN 'attempting' THEN 'uncertain'
+                    ELSE 'failed' END
+                WHERE cohort IN ('standard-pro-v1','standard-pro-v2')
+                    AND delivery IN ('queued','attempting')
+                RETURNING cohort,setup_id,delivery""").fetchall()
+            for cohort,setup_id,status in rows:
+                fields={"notification_delivery":status,
+                        "notification_updated_ms":now_ms,
+                        "notification_recovery_reason":(
+                            "interrupted_during_attempt" if status=="uncertain"
+                            else "interrupted_before_attempt")}
+                updated=self.conn.execute("""UPDATE scalp_shadow_outcomes
+                    SET trade=jsonb_set(trade,'{journal_json}',
+                        COALESCE(trade->'journal_json','{}'::jsonb) || %s::jsonb)
+                    WHERE cohort=%s AND setup_id=%s RETURNING setup_id""",
+                    (json.dumps(fields),cohort,setup_id)).fetchone()
+                if updated is None:
+                    raise RuntimeError("missing pro paper record during recovery")
+            self.conn.commit()
+            return len(rows)
+        except Exception:
+            self.conn.rollback()
+            raise
+
     def add_path_shadow(self, parent_cohort, signal, now_ms):
         """Independent silent paired execution arm; no parent claim or budget."""
         from .execution_paths import VERSION
