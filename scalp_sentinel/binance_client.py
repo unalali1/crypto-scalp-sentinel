@@ -134,6 +134,7 @@ class BinanceClient:
                                     "/fapi/v1/ticker/24hr", symbol=symbol)
         out["book"] = self.get("/fapi/v1/ticker/bookTicker", symbol=symbol)
         out["asof_ms"] = now_ms
+        out["oi_quality"]={"15m":"not_collected_standard","5m":"not_collected_standard"}
         return out
 
     def _closed_candles(self, symbol, timeframe, duration, now_ms, limit=140):
@@ -316,16 +317,21 @@ class BinanceClient:
                 try:
                     out["oi5"],out["oi5_age_ms"] = validate_series("oi5",300000,0)
                     out["oi5_available"] = True
-                except DataPending as exc:
+                except (BinanceError,ValueError,TypeError,KeyError,OverflowError) as exc:
                     out.pop("oi5",None)
                     out["oi5_available"] = False
-                    out["oi5_pending_reason"] = str(exc)
+                    out["oi5_pending_reason"] = str(exc)[:160]
                     with self._cache_lock:
                         self._cache.pop((symbol,"oi5"),None)
             else:
                 out["oi5_available"] = False
             out["asof_ms"]=now_ms
             out['oi_age_ms']=now_ms-int(out['oi'][-1]['timestamp'])
+            out["oi_quality"]={"15m":"verified_point_series",
+                               "5m":"verified_point_series" if out["oi5_available"] else "unavailable",
+                               "15m_source_ms":int(out["oi"][-1]["timestamp"]),
+                               "5m_source_ms":int(out["oi5"][-1]["timestamp"]) if out["oi5_available"] else None,
+                               "5m_reason":out.get("oi5_pending_reason")}
             return out
         except DataPending as exc:
             # Publication can lag a boundary. Keep valid candles cached, but
