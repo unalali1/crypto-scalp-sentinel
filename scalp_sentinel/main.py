@@ -17,7 +17,8 @@ from .journal import Journal, SCORE_LOW_COHORT
 from .notifier import TelegramRejected, format_pro_signal, format_signal, send_telegram
 from .research import candidate_v3, correlated, regime, v2_shadow_variants
 from .confluence import (detect_confluences, format_confluence_digest,
-                         format_confluence_proximity_digest, nearby_confluence_alerts)
+                         format_confluence_proximity_digest, nearby_confluence_alerts,
+                         fresh_context_price, observable_zones, closed_context_rows)
 from .price_zones import (detect_price_zones, nearby_zone_alert,
                            format_price_zone_digest, current_price)
 from .storage import Cooldowns
@@ -254,7 +255,7 @@ class Runner:
                 snap=self.snapshots[sym]
                 tick=snap['tick_size']
                 try:
-                    confluence_alerts.extend(detect_confluences(sym,snap,tick))
+                    confluence_alerts.extend(detect_confluences(sym,snap,tick,asof_ms=now_ms))
                 except Exception as exc:
                     log.warning("confluence_eval_failed symbol=%s kind=%s",sym,type(exc).__name__)
                 try:
@@ -633,7 +634,8 @@ class Runner:
                         except Exception:
                             snap[tf]=[]
             tick=next(f['tickSize'] for f in self.exchange[sym]['filters'] if f['filterType']=='PRICE_FILTER')
-            zones=detect_confluences(sym,snap,tick,timeframes=('4h','1d'),max_age=24,max_distance_atr=None)
+            zones=detect_confluences(sym,snap,tick,timeframes=('4h','1d'),max_age=24,max_distance_atr=None,
+                                     asof_ms=snap.get("asof_ms",now_ms))
             if not hasattr(self,'pro_final_zones'):
                 self.pro_final_zones={}
             self.pro_final_zones[sym]=zones
@@ -694,28 +696,56 @@ class Runner:
         if not hasattr(self.client, 'context_candles'):
             return 0
         alerts = []
+        # Refresh the executable context quote once for all symbols; do not
+        # rearm a zone from a stale candle or pre-scan book.
+        try:
+            books=self.client.get("/fapi/v1/ticker/bookTicker")
+            fresh_books={b["symbol"]:b for b in books} if isinstance(books,list) else {}
+        except Exception as exc:
+            log.warning("htf_proximity_quotes_unavailable kind=%s",type(exc).__name__)
+            return 0
+        observed= self.decision_now() if getattr(self,"exchange_clock",None) is not None else now_ms
+        observed_zones=0
+        stale_quotes=0
+        missing_history=0
         for sym in symbols:
             snap = self.snapshots.get(sym)
             if not snap or sym not in self.exchange:
                 continue
             tick = next(f['tickSize'] for f in self.exchange[sym]['filters'] if f['filterType'] == 'PRICE_FILTER')
             ctx_snap = dict(snap)
+            ctx_snap["book"]=fresh_books.get(sym,{})
+            spot=fresh_context_price(ctx_snap,observed)
+            if spot is None:
+                stale_quotes+=1
+                continue
             for tf in ('4h', '1d'):
                 if tf not in ctx_snap:
                     try:
                         ctx_snap[tf] = self.client.context_candles(sym, tf, now_ms)
                     except Exception:
                         ctx_snap[tf] = []
-            found = nearby_confluence_alerts(sym, ctx_snap, tick, timeframes=('4h', '1d'))
+            for tf in ("4h","1d"):
+                valid=closed_context_rows(ctx_snap.get(tf,[]),tf,observed)
+                if not valid:
+                    missing_history+=1
+                ctx_snap[tf]=valid
+            zones=detect_confluences(sym,ctx_snap,tick,max_age=24,max_distance_atr=None,asof_ms=observed)
+            all_zones=observable_zones(zones)
+            observed_zones+=len(all_zones)
+            # Crucial: observe distant zones as well as near zones.
+            if all_zones and not self.cfg.dry_run:
+                self.journal.observe_price_zones(sym,all_zones,spot,observed)
+            found=nearby_confluence_alerts(sym,ctx_snap,tick,zones=zones,price=spot,asof_ms=observed)
             if found:
-                spot = found[0]['price']
-                self.journal.observe_price_zones(sym, found, spot, now_ms)
                 for alert in found:
                     if self.cfg.dry_run:
                         log.info('DRY_RUN proximity_confluence symbol=%s tf=%s role=%s dist=%.6g',
                                  sym, alert['timeframe'], alert['role'], alert['distance'])
-                    elif self.journal.claim_price_zone(alert, now_ms):
+                    elif self.journal.claim_price_zone(alert, observed):
                         alerts.append(alert)
+        log.info("htf_proximity_observed zones=%d stale_quotes=%d missing_history=%d claimed=%d",
+                 observed_zones,stale_quotes,missing_history,len(alerts))
         if not alerts:
             return 0
         sent = 0
@@ -752,7 +782,10 @@ class Runner:
                         rows=future.result()
                         tick=next(f['tickSize'] for f in self.exchange[sym]['filters']
                                   if f['filterType']=='PRICE_FILTER')
-                        alerts.extend(detect_confluences(sym,{tf:rows},tick,timeframes=(tf,)))
+                        if not closed_context_rows(rows,tf,now_ms):
+                            failed+=1
+                            continue
+                        alerts.extend(detect_confluences(sym,{tf:rows},tick,timeframes=(tf,),asof_ms=now_ms))
                     except Exception as exc:
                         failed+=1
                         log.warning('confluence_data_failed symbol=%s timeframe=%s reason=%s',
