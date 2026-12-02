@@ -4,7 +4,7 @@ import json
 import logging
 import time
 from copy import deepcopy
-from .tracker import ACTIVE, MINUTE, advance_trade, COLUMNS, _persist, bounded_agg_loader
+from .tracker import ACTIVE, MINUTE, advance_trade, COLUMNS, _persist, bounded_agg_loader, closed_tracking_prefix
 from .performance import settle_funding
 
 log=logging.getLogger("sentinel.journal")
@@ -20,19 +20,27 @@ def paper_trade(signal, now_ms):
         journal_json=dict(signal.journal))
 
 
-def catch_up(trade, client, now_ms, agg_loader=None):
+def catch_up(trade, client, now_ms, agg_loader=None, deadline=None):
     last=((now_ms-2000)//MINUTE-1)*MINUTE
     for _ in range(2):
+        if deadline is not None and time.monotonic()+10>=deadline:
+            break
         start=trade["last_checked_ms"]+MINUTE
         if start>last or trade["status"] not in ACTIVE:
             break
         end=min(last,start+999*MINUTE)
         bars=client.get("/fapi/v1/klines",symbol=trade["symbol"],interval="1m",
                         startTime=start,endTime=end+MINUTE-1,limit=1000)
-        bars=[b for b in bars if start<=int(b[0])<=end]
-        if not bars:
+        bars,gap=closed_tracking_prefix(bars,start,end)
+        if bars:
+            trade=advance_trade(trade,bars,agg_loader=agg_loader)
+        p=trade.setdefault("journal_json",{})
+        if gap is not None and trade["status"] in ACTIVE:
+            p.update(tracking_gap_ms=gap,tracking_gap_reason="missing_or_invalid_closed_minute",
+                     tracking_gap_observed_ms=now_ms)
             break
-        trade=advance_trade(trade,bars,agg_loader=agg_loader)
+        p.pop("tracking_gap_ms",None)
+        p.pop("tracking_gap_reason",None)
     return trade
 
 
@@ -109,6 +117,7 @@ class Journal:
             conn.execute("CREATE INDEX IF NOT EXISTS scalp_replay_time ON scalp_replay_frames(observed_ms)")
             conn.execute("CREATE INDEX IF NOT EXISTS scalp_outcomes_status ON scalp_signal_outcomes(status)")
             conn.execute("CREATE INDEX IF NOT EXISTS scalp_shadow_status ON scalp_shadow_outcomes(status)")
+            conn.execute("ALTER TABLE scalp_shadow_outcomes ADD COLUMN IF NOT EXISTS tracking_attempt_ms BIGINT NOT NULL DEFAULT 0")
             conn.execute("""CREATE TABLE IF NOT EXISTS scalp_assessments (
                 symbol TEXT NOT NULL, observed_ms BIGINT NOT NULL, version TEXT NOT NULL,
                 side TEXT NOT NULL, checks JSONB NOT NULL, eligible BOOLEAN NOT NULL,
@@ -804,20 +813,27 @@ class Journal:
         rows=self.conn.execute("""SELECT cohort,setup_id,trade FROM scalp_shadow_outcomes
             WHERE status IN (%s,%s,%s) OR (trade->'journal_json'->>'costs_complete')='false'
             OR (trade->'journal_json'->>'markout_state')='pending'
-            ORDER BY sent_at_ms LIMIT 200""",ACTIVE).fetchall()
+            ORDER BY tracking_attempt_ms ASC,
+                CASE WHEN status IN ('OPEN','TP1_HIT') THEN 0
+                     WHEN status='AWAITING_ENTRY' THEN 1 ELSE 2 END,
+                sent_at_ms,cohort,setup_id LIMIT 200""",ACTIVE).fetchall()
         self.conn.commit()
         deadline=time.monotonic()+budget_seconds
         agg_loader=bounded_agg_loader(client,deadline)
         for cohort,setup,t in rows:
-            if time.monotonic()>=deadline:
+            if time.monotonic()+10>=deadline:
                 break
             try:
-                t=catch_up(t,client,now_ms,agg_loader=agg_loader)
+                self.conn.execute("UPDATE scalp_shadow_outcomes SET tracking_attempt_ms=%s WHERE cohort=%s AND setup_id=%s",
+                                  (now_ms,cohort,setup))
+                self.conn.commit()
+                t=catch_up(t,client,now_ms,agg_loader=agg_loader,deadline=deadline)
                 # Price progress must survive a funding endpoint failure.
                 self.conn.execute("UPDATE scalp_shadow_outcomes SET trade=%s::jsonb,status=%s WHERE cohort=%s AND setup_id=%s",
                                   (json.dumps(t),t["status"],cohort,setup))
                 self.conn.commit()
-                funding(t,client,now_ms)
+                if time.monotonic()<deadline-10:
+                    funding(t,client,now_ms)
                 if time.monotonic()<deadline-10:
                     from .pro_experiments import update_markouts
                     update_markouts(t,client,now_ms)
