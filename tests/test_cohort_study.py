@@ -45,11 +45,17 @@ def controls(rows):
                     for t in rows])
 
 
+def ledger(rows):
+    return [dict(cohort=t["cohort"],stage="recorded",observed_ms=t["sent_at_ms"],
+                 details={"paired_opportunity_id":t["journal_json"]["paired_opportunity_id"]})
+            for t in rows]
+
+
 class CohortStudyTests(unittest.TestCase):
     def test_mature_all_ideas_include_zero_no_entry(self):
         rows=[trade(0,value=1),trade(1,status="NO_ENTRY",value=10),
               trade(2,status="INVALIDATED",value=10)]
-        r=cohort_report(rows,plan(),"A",ASOF)
+        r=cohort_report(rows,plan(),"A",ASOF,opportunity_events=ledger(rows))
         self.assertEqual(r["resolved"],3)
         self.assertEqual(r["no_entry"],2)
         self.assertAlmostEqual(r["primary_all_idea_mean_low_r"],1/3)
@@ -58,7 +64,7 @@ class CohortStudyTests(unittest.TestCase):
     def test_expired_open_missing_version_and_data_gap_veto(self):
         rows=[trade(0),trade(1,status="OPEN"),trade(2,status="DATA_GAP"),trade(3)]
         rows[3]["journal_json"]["execution_version"]="old"
-        r=cohort_report(rows,plan(),"A",ASOF)
+        r=cohort_report(rows,plan(),"A",ASOF,opportunity_events=ledger(rows))
         self.assertEqual(r["unresolved_reasons"],dict(expired_open=1,data_gap=1,version_mismatch=1))
         self.assertIsNone(r["primary_all_idea_mean_low_r"])
         self.assertEqual(r["complete_case_mean_low_r"],.2)
@@ -74,13 +80,22 @@ class CohortStudyTests(unittest.TestCase):
     def test_pairs_use_exact_identity_and_no_entry_zero(self):
         rows=[trade(0,"A",value=.5),trade(0,"B",value=.8),
               trade(2,"A",status="NO_ENTRY"),trade(2,"B",value=-.1)]
-        p=paired_report(rows,plan(),"A","B",ASOF)
+        p=paired_report(rows,plan(),"A","B",ASOF,ledger(rows))
         self.assertTrue(p["complete_pair_coverage"])
         self.assertAlmostEqual(p["paired_mean_delta"],.1)
         self.assertEqual(len(p["paired_daily"]),2)
-        r=paired_report(rows[:-1],plan(),"A","B",ASOF)
+        r=paired_report(rows[:-1],plan(),"A","B",ASOF,ledger(rows))
         self.assertEqual(r["unmatched_ideas"],1)
         self.assertIsNone(r["paired_mean_delta"])
+
+    def test_missing_recorded_idea_prevents_primary_mean(self):
+        rows=[trade(0),trade(1)]
+        r=cohort_report(rows[:1],plan(),"A",ASOF,opportunity_events=ledger(rows))
+        self.assertEqual(r["opportunity_coverage"]["missing_outcomes"],1)
+        self.assertIsNone(r["primary_all_idea_mean_low_r"])
+        self.assertIn("opportunity_ledger_coverage_not_verified",r["reasons"])
+        absent=cohort_report(rows,plan(),"A",ASOF)
+        self.assertIsNone(absent["primary_all_idea_mean_low_r"])
 
     def test_calendar_blocks_keep_intraday_dependence(self):
         rows=[dict(sent_at_ms=d*DAY_MS,value=v) for d in range(60) for v in (1,-1)]
@@ -89,7 +104,7 @@ class CohortStudyTests(unittest.TestCase):
 
     def test_registered_family_and_real_matched_null_required(self):
         rows=[trade(i) for i in range(160)]
-        r=cohort_report(rows,plan(),"A",ASOF)
+        r=cohort_report(rows,plan(),"A",ASOF,opportunity_events=ledger(rows))
         self.assertIn("matched_null_controls_not_verified",r["reasons"])
         self.assertAlmostEqual(r["alpha_per_hypothesis"],.05/8)
         export=controls(rows)
@@ -97,7 +112,7 @@ class CohortStudyTests(unittest.TestCase):
         self.assertTrue(null["passed"],null)
         self.assertLess(null["random_p"],.05/8)
         self.assertAlmostEqual(null["inverted_mean_r"],-.2)
-        r=cohort_report(rows,plan(),"A",ASOF,export)
+        r=cohort_report(rows,plan(),"A",ASOF,export,ledger(rows))
         self.assertTrue(r["numeric_gates_pass"],r["reasons"])
         self.assertFalse(r["pass_all"])  # external provenance still requires independent review
         self.assertTrue(r["external_control_provenance_requires_review"])
@@ -111,7 +126,7 @@ class CohortStudyTests(unittest.TestCase):
         rows=[trade(i,value=.01) for i in range(160)]
         for t in rows:
             t["symbol"]="ONE"
-        r=cohort_report(rows,plan(),"A",ASOF)
+        r=cohort_report(rows,plan(),"A",ASOF,opportunity_events=ledger(rows))
         self.assertIn("double_cost_not_positive",r["reasons"])
         self.assertIn("positive_return_concentration",r["reasons"])
 
