@@ -302,10 +302,15 @@ class Runner:
         clock=getattr(self,'exchange_clock',None)
         return clock.now() if clock is not None else int(time.time()*1000)
 
-    def prepare_at_exchange_time(self, signal, book, decision_ms):
+    def prepare_at_exchange_time(self, signal, book, decision_ms, quote_bounds=None):
         if getattr(self,"exchange_clock",None) is not None and book.get("time") is not None:
             try:
-                fresh=self.exchange_clock.quote_fresh(int(book["time"]))
+                if quote_bounds is None:
+                    fresh=self.exchange_clock.quote_fresh(int(book["time"]))
+                else:
+                    low,high=quote_bounds
+                    source=int(book["time"])
+                    fresh=low-source>=-2000 and high-source<=15000
             except (TypeError,ValueError,OverflowError):
                 return "missing_or_invalid_book"
             if not fresh:
@@ -416,11 +421,15 @@ class Runner:
                     continue
                 rank(signal,self.snapshots[signal.symbol],self.snapshots,peers,self.cfg)
             ready.append(signal)
-        delivered=self.deliver(ready,'primary',now_ms)
+        # Collect both selectors before freezing the common executable quote.
+        pro_batches=[]
         if pro_shadow_enabled:
-            self.run_pro_shadows(symbols,fresh_books,pro_peers,now_ms)
+            pro_batches.append(self.run_pro_shadows(symbols,fresh_books,pro_peers,now_ms,collect_only=True))
         if pro_v2_enabled:
-            self.run_pro_v2_shadows(symbols,fresh_books,pro_v2_peers,now_ms)
+            pro_batches.append(self.run_pro_v2_shadows(symbols,fresh_books,pro_v2_peers,now_ms,collect_only=True))
+        if pro_batches:
+            self.finalize_pro_batches(pro_batches)
+        delivered=self.deliver(ready,'primary',now_ms)
         self.full_bucket=bucket
         duration=int((time.monotonic()-started)*1000)
         metrics=dict(symbols=len(symbols),assessed=assessed,eligible=eligible,
@@ -446,7 +455,7 @@ class Runner:
                 quality_score=getattr(signal,'quality_score',None)))
         self.journal.decision(signal,'primary',now_ms,reason)
 
-    def run_pro_shadows(self, symbols, fresh_books, pro_peers, now_ms):
+    def run_pro_shadows(self, symbols, fresh_books, pro_peers, now_ms, collect_only=False):
         """Evaluate and paper-record the improved shadow cohort independently of primary delivery."""
         btc=self.snapshots.get('BTCUSDT')
         assessed=eligible=recorded=0
@@ -478,43 +487,79 @@ class Runner:
                 if not sig.eligible:
                     continue
                 eligible+=1
-                book=fresh_books.get(sym) or snap.get('book',{})
-                decision_ms=self.decision_now()
-                reason=self.prepare_at_exchange_time(sig,book,decision_ms)
-                if reason:
-                    reasons[reason]=reasons.get(reason,0)+1
-                    continue
-                snap['book']=book
-                rank(sig,snap,self.snapshots,pro_peers,self.cfg)
                 ready.append(sig)
-        for sig,block_reason in select_pro_candidates(ready,pro_peers,self.snapshots,self.cfg.pro_correlation_threshold):
+        batch=(PRO_COHORT,ready,pro_peers,reasons,assessed,eligible)
+        if collect_only:
+            return batch
+        self.finalize_pro_batches([batch])
+
+    def record_pro_batch(self, batch, fresh_books, decision_ms, quote_bounds):
+        cohort, candidates, peers, reasons, assessed, eligible = batch
+        ready=[]
+        recorded=0
+        for sig in candidates:
+            book=fresh_books.get(sig.symbol,{})
+            reason=self.prepare_at_exchange_time(sig,book,decision_ms,quote_bounds)
+            if reason:
+                reasons[reason]=reasons.get(reason,0)+1
+                continue
+            snap=self.snapshots[sig.symbol]
+            snap['book']=book
+            sig.journal.update(common_decision_ms=decision_ms,
+                               quote_source_ms=int(book['time']),
+                               quote_age_upper_ms=quote_bounds[1]-int(book['time']))
+            if cohort==PRO_COHORT:
+                rank(sig,snap,self.snapshots,peers,self.cfg)
+            else:
+                rank_pro_v2(sig,self.cfg)
+            ready.append(sig)
+        notifications=[]
+        for sig,block_reason in select_pro_candidates(ready,peers,self.snapshots,self.cfg.pro_correlation_threshold):
             if block_reason:
                 reasons[block_reason]=reasons.get(block_reason,0)+1
                 continue
-            decision_ms=self.decision_now()
-            if not self.journal.claim(PRO_COHORT,sig,decision_ms):
+            if not self.journal.claim(cohort,sig,decision_ms):
                 reasons['pro_setup_already_used']=reasons.get('pro_setup_already_used',0)+1
                 continue
-            sig.journal.update(shadow_only=True,notification_policy='pro-shadow-v1')
-            self.journal.add_shadow(PRO_COHORT,sig,decision_ms)
+            sig.journal.update(shadow_only=True,notification_policy='pro-shadow-v1' if cohort==PRO_COHORT else 'pro-shadow-v2')
+            self.journal.add_shadow(cohort,sig,decision_ms)
             if getattr(self.cfg,'pro_path_shadow_enabled',False):
-                self.journal.add_path_shadow(PRO_COHORT,sig,decision_ms)
+                self.journal.add_path_shadow(cohort,sig,decision_ms)
             recorded+=1
             tg_cohort=getattr(self.cfg,'pro_telegram_cohort','standard-pro-v2')
-            if getattr(self.cfg,'pro_telegram_enabled',False) and tg_cohort in (PRO_COHORT,'both') and not self.cfg.dry_run:
-                try:
-                    send_telegram(self.cfg.telegram_token,self.cfg.telegram_chat_id,
-                                  format_pro_signal(sig,self.cfg.timezone))
-                except Exception as exc:
-                    log.warning('pro_shadow_telegram_failed cohort=%s symbol=%s kind=%s',PRO_COHORT,sig.symbol,type(exc).__name__)
+            if getattr(self.cfg,'pro_telegram_enabled',False) and tg_cohort in (cohort,'both') and not self.cfg.dry_run:
+                notifications.append((cohort,sig))
             log.info('pro_shadow_recorded cohort=%s symbol=%s side=%s setup=%s quality=%.2f cost_r=%.3f regime=%s',
-                     PRO_COHORT,sig.symbol,sig.side,sig.strategy_version,
+                     cohort,sig.symbol,sig.side,sig.strategy_version,
                      getattr(sig,'quality_score',0.0),sig.journal.get('estimated_cost_r',0.0),
                      sig.journal.get('regime','?'))
         log.info('pro_shadow_scan cohort=%s assessed=%d eligible=%d ready=%d recorded=%d reasons=%s',
-                 PRO_COHORT,assessed,eligible,len(ready),recorded,json.dumps(reasons,sort_keys=True))
+                 cohort,assessed,eligible,len(ready),recorded,json.dumps(reasons,sort_keys=True))
+        return notifications
 
-    def run_pro_v2_shadows(self, symbols, fresh_books, pro_v2_peers, now_ms):
+    def finalize_pro_batches(self, batches):
+        """One exchange-time quote snapshot for both cohorts; Telegram is downstream."""
+        if not any(batch[1] for batch in batches):
+            return
+        try:
+            books=self.client.get('/fapi/v1/ticker/bookTicker')
+            fresh_books={b['symbol']:b for b in books} if isinstance(books,list) else {}
+        except BinanceError:
+            fresh_books={}
+            log.warning('pro_common_quotes_unavailable')
+        clock=getattr(self,'exchange_clock',None)
+        decision_ms,upper=clock.bounds() if clock is not None else (self.decision_now(),)*2
+        notifications=[]
+        for batch in batches:
+            notifications.extend(self.record_pro_batch(batch,fresh_books,decision_ms,(decision_ms,upper)))
+        for cohort,sig in notifications:
+            try:
+                send_telegram(self.cfg.telegram_token,self.cfg.telegram_chat_id,
+                              format_pro_signal(sig,self.cfg.timezone))
+            except Exception as exc:
+                log.warning('pro_shadow_telegram_failed cohort=%s symbol=%s kind=%s',cohort,sig.symbol,type(exc).__name__)
+
+    def run_pro_v2_shadows(self, symbols, fresh_books, pro_v2_peers, now_ms, collect_only=False):
         """Evaluate and paper-record standard-pro-v2 in parallel with v1."""
         btc=self.snapshots.get('BTCUSDT')
         premium_map={}
@@ -566,42 +611,11 @@ class Runner:
                 if not self.journal.stop_cooldown_ok(PRO_V2_COHORT,sym,sig.side,stop_cd,now_ms):
                     reasons['pro2_stop_cooldown']=reasons.get('pro2_stop_cooldown',0)+1
                     continue
-                book=fresh_books.get(sym) or snap.get('book',{})
-                decision_ms=self.decision_now()
-                reason=self.prepare_at_exchange_time(sig,book,decision_ms)
-                if reason:
-                    reasons[reason]=reasons.get(reason,0)+1
-                    continue
-                snap['book']=book
-                rank_pro_v2(sig,self.cfg)
                 ready.append(sig)
-        tg_cohort=getattr(self.cfg,'pro_telegram_cohort','standard-pro-v2')
-        for sig,block_reason in select_pro_candidates(ready,pro_v2_peers,self.snapshots,self.cfg.pro_correlation_threshold):
-            if block_reason:
-                reasons[block_reason]=reasons.get(block_reason,0)+1
-                continue
-            decision_ms=self.decision_now()
-            if not self.journal.claim(PRO_V2_COHORT,sig,decision_ms):
-                reasons['pro2_setup_already_used']=reasons.get('pro2_setup_already_used',0)+1
-                continue
-            sig.journal.update(shadow_only=True,notification_policy='pro-shadow-v2')
-            self.journal.add_shadow(PRO_V2_COHORT,sig,decision_ms)
-            if getattr(self.cfg,'pro_path_shadow_enabled',False):
-                self.journal.add_path_shadow(PRO_V2_COHORT,sig,decision_ms)
-            recorded+=1
-            if getattr(self.cfg,'pro_telegram_enabled',False) and tg_cohort in (PRO_V2_COHORT,'both') and not self.cfg.dry_run:
-                try:
-                    send_telegram(self.cfg.telegram_token,self.cfg.telegram_chat_id,
-                                  format_pro_signal(sig,self.cfg.timezone))
-                except Exception as exc:
-                    log.warning('pro_shadow_telegram_failed cohort=%s symbol=%s kind=%s',PRO_V2_COHORT,sig.symbol,type(exc).__name__)
-            log.info('pro_shadow_recorded cohort=%s symbol=%s side=%s setup=%s quality=%.2f cost_r=%.3f regime=%s rs_bps=%.1f mtf=%s session=%s',
-                     PRO_V2_COHORT,sig.symbol,sig.side,sig.strategy_version,
-                     getattr(sig,'quality_score',0.0),sig.journal.get('estimated_cost_r',0.0),
-                     sig.journal.get('regime','?'),sig.journal.get('rs_vs_btc_bps',0.0),
-                     sig.journal.get('mtf_confluence','neutral'),sig.journal.get('session','?'))
-        log.info('pro_shadow_scan cohort=%s assessed=%d eligible=%d ready=%d recorded=%d reasons=%s',
-                 PRO_V2_COHORT,assessed,eligible,len(ready),recorded,json.dumps(reasons,sort_keys=True))
+        batch=(PRO_V2_COHORT,ready,pro_v2_peers,reasons,assessed,eligible)
+        if collect_only:
+            return batch
+        self.finalize_pro_batches([batch])
 
     def standard_maintenance(self,now_ms):
         if self.cfg.dry_run:
