@@ -417,9 +417,10 @@ class Journal:
         if self.conn is None:
             return [t for t in self.memory_trades if t.get("cohort")==cohort and t["status"] in ACTIVE]
         if cohort=="primary":
-            rows=self.conn.execute("SELECT symbol,side,journal_json FROM scalp_signal_outcomes WHERE status IN (%s,%s,%s)",ACTIVE).fetchall()
+            rows=self.conn.execute("SELECT symbol,side,journal_json,status,last_checked_ms,sent_at_ms FROM scalp_signal_outcomes WHERE status IN (%s,%s,%s)",ACTIVE).fetchall()
             self.conn.commit()
-            return [dict(symbol=s,side=d,journal_json=p) for s,d,p in rows]
+            return [dict(symbol=s,side=d,journal_json=p,status=status,last_checked_ms=cursor,sent_at_ms=stamp)
+                    for s,d,p,status,cursor,stamp in rows]
         rows=self.conn.execute("SELECT trade FROM scalp_shadow_outcomes WHERE cohort=%s AND status IN (%s,%s,%s)",(cohort,*ACTIVE)).fetchall()
         self.conn.commit()
         return [r[0] for r in rows]
