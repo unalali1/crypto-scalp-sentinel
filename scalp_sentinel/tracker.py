@@ -116,6 +116,9 @@ def advance_trade(trade, candles):
     The entry candle must not contain any stop/target touch: such a candle
     cannot establish the correct sequence from OHLC data alone.
     """
+    from .execution_paths import VERSION, advance_paths
+    if (trade.get("journal_json") or {}).get("execution_version") == VERSION:
+        return advance_paths(trade, candles)
     trade = dict(trade)
     trade["journal_json"] = dict(trade.get("journal_json") or {})
     policy = trade["journal_json"]
