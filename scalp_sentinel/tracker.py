@@ -341,6 +341,32 @@ def _persist(conn, trade):
     conn.commit()
 
 
+class TrackingHistory:
+    """Cycle-local cache of complete, immutable closed minute pages.
+
+    Multiple paper arms frequently share symbol and cursor. Do not retain
+    gaps or failed requests. Cap entries and use exact range identities.
+    """
+    def __init__(self,client,max_pages=64):
+        self.client=client
+        self.max_pages=max_pages
+        self.pages={}
+        self.hits=0
+
+    def get(self,symbol,start,end):
+        key=(symbol,start,end)
+        if key in self.pages:
+            self.hits+=1
+            return self.pages[key],None
+        bars=self.client.get("/fapi/v1/klines",symbol=symbol,interval="1m",
+                             startTime=start,endTime=end+MINUTE-1,
+                             limit=(end-start)//MINUTE+1)
+        prefix,gap=closed_tracking_prefix(bars,start,end)
+        if gap is None and len(self.pages)<self.max_pages:
+            self.pages[key]=prefix
+        return prefix,gap
+
+
 def closed_tracking_prefix(bars,start,end):
     """Advance only contiguous, validated closed minute evidence."""
     cursor=start
@@ -382,6 +408,7 @@ def track_signals(database_url, client, now_ms=None, initialize=True, budget_sec
         resolved = 0
         deadline=time.monotonic()+budget_seconds
         agg_loader=bounded_agg_loader(client,deadline)
+        history=TrackingHistory(client)
         for row in rows:
             if time.monotonic()>=deadline:
                 break
@@ -396,12 +423,7 @@ def track_signals(database_url, client, now_ms=None, initialize=True, budget_sec
                     if start > last_closed_open or trade["status"] not in ACTIVE:
                         break
                     end = min(last_closed_open, start + 999 * MINUTE)
-                    bars = client.get(
-                        "/fapi/v1/klines", symbol=trade["symbol"],
-                        interval="1m", startTime=start,
-                        endTime=end + MINUTE - 1, limit=1000,
-                    )
-                    bars,gap=closed_tracking_prefix(bars,start,end)
+                    bars,gap=history.get(trade["symbol"],start,end)
                     if bars:
                         trade = advance_trade(trade, bars, agg_loader=agg_loader)
                     p=trade.setdefault("journal_json",{})
@@ -427,5 +449,5 @@ def track_signals(database_url, client, now_ms=None, initialize=True, budget_sec
                 conn.rollback()
                 log.warning("track_failed id=%s symbol=%s kind=%s",
                             trade["id"], trade["symbol"], type(exc).__name__)
-        log.info("tracking_finished active_checked=%d resolved=%d", len(rows), resolved)
+        log.info("tracking_finished active_selected=%d resolved=%d history_cache_hits=%d",len(rows),resolved,history.hits)
 
