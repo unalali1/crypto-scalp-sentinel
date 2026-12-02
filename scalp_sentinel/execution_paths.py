@@ -190,3 +190,55 @@ def advance_paths(trade,candles):
              net_r_low=min(x[2] for x in vals),net_r_high=max(x[2] for x in vals),
              costs_complete=not filled)
     return trade
+
+
+def settle_path_funding(trade, events):
+    """Apply each payment only to a path's possible exposed quantity.
+
+    Timestamps in OHLC paths are minute buckets; order within a bucket is
+    unknown, so retain a quantity interval. A missing explicitly expected
+    payment remains pending, not silently zero.
+    """
+    p=trade["journal_json"]
+    paths=[Path(**x) for x in p["execution_paths"]]
+    if any(x.phase in ACTIVE_PHASES for x in paths):
+        return
+    by_time={int(e["fundingTime"]):e for e in events}
+    possible=[x for x in paths if x.filled is not None]
+    required={int(t) for t in p.get("funding_expected_times", [])
+              if any(x.filled<=int(t)<x.exit_time+MINUTE for x in possible)}
+    missing=sorted(required-by_time.keys())
+    if missing:
+        p.update(costs_complete=False, funding_missing_times=missing)
+        return
+    p.pop("funding_missing_times",None)
+    sign=-1 if trade["side"]=="SHORT" else 1
+    risk=abs(trade["entry_price"]-trade["stop_price"])
+    f=p.get("tp1_fraction",.5)
+    results=[]
+    for path in paths:
+        gross,cost,net=path_economics(trade,path)
+        lo=hi=0.0
+        if path.filled is not None:
+            for ts,event in sorted(by_time.items()):
+                if not path.filled<=ts<path.exit_time+MINUTE:
+                    continue
+                value=sign*float(event["fundingRate"])*float(event["markPrice"])/risk
+                if not isfinite(value):
+                    raise ValueError("invalid funding event")
+                qlo=qhi=1.0
+                if path.tp1 is not None:
+                    if ts>=path.tp1+MINUTE:
+                        qlo=qhi=1-f
+                    elif ts>=path.tp1:
+                        qlo=1-f
+                if ts<path.filled+MINUTE or ts>=path.exit_time:
+                    qlo=0.0
+                lo+=min(value*qlo,value*qhi)
+                hi+=max(value*qlo,value*qhi)
+        results.append((net-hi,net-lo,lo,hi))
+    p.update(net_r_low=min(x[0] for x in results),
+             net_r_high=max(x[1] for x in results),
+             funding_r_low=min(x[2] for x in results),
+             funding_r_high=max(x[3] for x in results),
+             costs_complete=True)
