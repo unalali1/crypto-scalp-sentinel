@@ -53,13 +53,14 @@ def reference_levels(snapshot, asof):
     return out
 
 
-def validate_context(symbol,snapshot,btc,premium,zones):
+def validate_context(symbol,snapshot,btc,premium,zones,decision_ms=None):
     """Return explicit veto reasons and corrected context, without mutating input."""
     reasons=[]
     try:
         asof=int(snapshot["asof_ms"])
     except (KeyError,TypeError,ValueError):
         return ["pro2_missing_asof"],{}
+    context_now=asof if decision_ms is None else decision_ms
     for tf,duration in DURATIONS.items():
         minimum=60 if tf in ("5m","15m","4h","1d") else 30
         if not closed_history(snapshot.get(tf),duration,asof,minimum):
@@ -75,8 +76,8 @@ def validate_context(symbol,snapshot,btc,premium,zones):
         basis=float(premium["premium_bps"])
         observed=int(premium["premium_observed_ms"])
         next_time=int(premium["next_funding_time_ms"])
-        if not (isfinite(rate) and isfinite(basis) and -2000<=asof-observed<=300000
-                and next_time>asof):
+        if not (isfinite(rate) and isfinite(basis) and -2000<=context_now-observed<=300000
+                and next_time>context_now):
             raise ValueError("stale premium")
     except (KeyError,TypeError,ValueError,OverflowError):
         reasons.append("pro2_missing_or_stale_funding")
