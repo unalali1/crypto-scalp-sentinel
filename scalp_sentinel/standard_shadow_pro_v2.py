@@ -209,6 +209,12 @@ def assess_pro_v2(symbol, snapshot, tick_size, btc_snapshot, cfg,
     rs_bps = 0.0 if symbol == "BTCUSDT" else rs_vs_btc_bps(snapshot, btc_snapshot)
     funding_rate = float((premium_info or {}).get("funding_rate", 0.0))
     premium_bps = float((premium_info or {}).get("premium_bps", 0.0))
+    funding_observation = {}
+    if premium_info and premium_info.get("next_funding_time_ms") is not None:
+        funding_observation = {
+            "funding_schedule_observed_ms": premium_info.get("premium_observed_ms"),
+            "funding_expected_times": [premium_info["next_funding_time_ms"]],
+        }
 
     output = []
     for side in ("LONG", "SHORT"):
@@ -268,6 +274,7 @@ def assess_pro_v2(symbol, snapshot, tick_size, btc_snapshot, cfg,
                 "close_loc": round(close_loc, 3),
                 "micro_rsi_div": micro_div,
                 "rs_vs_btc_bps": round(rs_bps, 2),
+                **funding_observation,
                 "funding_rate": round(funding_rate, 6),
                 "premium_bps": round(premium_bps, 2),
                 "crowded_flush": crowded_flush,
@@ -318,6 +325,7 @@ def assess_pro_v2(symbol, snapshot, tick_size, btc_snapshot, cfg,
                 "compression_ratio": round(median_prior_range / a5, 3),
                 "ema_squeeze": ema_squeeze,
                 "rs_vs_btc_bps": round(rs_bps, 2),
+                **funding_observation,
                 "funding_rate": round(funding_rate, 6),
                 "premium_bps": round(premium_bps, 2),
                 "mtf_confluence": mtf_vcp,
