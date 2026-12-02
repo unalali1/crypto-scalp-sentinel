@@ -356,8 +356,10 @@ class Runner:
         deadline=started+self.cfg.scan_budget_seconds
         workers=getattr(self.cfg,'scan_workers',8) if pro else 3
         pool=ThreadPoolExecutor(max_workers=workers)
+        exposed={p["symbol"] for p in peers+pro_peers+pro_v2_peers}
+        ordered=sorted(wanted,key=lambda s:(s!="BTCUSDT",s not in exposed,s))
         jobs={pool.submit(self.client.scalp_snapshot,s,now_ms,deadline):s
-              for s in sorted(wanted)} if pro else {
+              for s in ordered} if pro else {
               pool.submit(self.client.scalp_snapshot,s,now_ms):s for s in symbols}
         try:
             for future in as_completed(jobs, timeout=max(.1,deadline-time.monotonic())):
@@ -444,6 +446,12 @@ class Runner:
                           score=getattr(s,'quality_score',s.score),
                           regime=(getattr(s,'journal',{}) or {}).get('regime'))
                      for s in sorted(ready,key=lambda s:-getattr(s,'quality_score',s.score))])
+        from .portfolio_risk import risk_report
+        metrics["paper_portfolio_risk"]=risk_report(
+            {cohort:self.journal.active(cohort) for cohort in ("primary",SCORE_LOW_COHORT,PRO_COHORT,PRO_V2_COHORT)},
+            self.snapshots,now_ms,getattr(self.cfg,"pro_correlation_threshold",.75))
+        if hasattr(self.client,"budget"):
+            metrics["api_budget"]=self.client.budget.snapshot()
         self.journal.record_standard_scan(bucket*300000,metrics)
         log.info('standard_scan_finished symbols=%d assessed=%d eligible=%d delivered=%d failed=%d duration_ms=%d reasons=%s',
                  len(symbols),assessed,eligible,delivered,len(failures),duration,json.dumps(reasons,sort_keys=True))
