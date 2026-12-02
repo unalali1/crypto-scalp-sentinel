@@ -83,6 +83,7 @@ class Journal:
     def __init__(self, conn=None):
         self.conn=conn
         self.memory_setups=set()
+        self.memory_opportunities={}
         self.memory_trades=[]
         self.memory_confluences=set()
         self.memory_price_zones=set()
@@ -124,6 +125,15 @@ class Journal:
                 side TEXT NOT NULL, reason TEXT NOT NULL,
                 PRIMARY KEY(symbol,observed_ms,cohort,side))""")
             conn.execute("CREATE INDEX IF NOT EXISTS scalp_decision_time ON scalp_decisions(observed_ms)")
+            conn.execute("""CREATE TABLE IF NOT EXISTS scalp_opportunity_events (
+                cohort TEXT NOT NULL, opportunity_id TEXT NOT NULL,
+                scan_ms BIGINT NOT NULL, stage TEXT NOT NULL,
+                symbol TEXT NOT NULL, side TEXT, strategy TEXT,
+                observed_ms BIGINT NOT NULL, reason TEXT NOT NULL,
+                details JSONB NOT NULL,
+                PRIMARY KEY(cohort,opportunity_id,scan_ms,stage))""")
+            conn.execute("""CREATE INDEX IF NOT EXISTS scalp_opportunity_scan
+                ON scalp_opportunity_events(scan_ms,cohort,stage)""")
             conn.execute("""CREATE TABLE IF NOT EXISTS scalp_candidate_arrivals (
                 cohort TEXT NOT NULL, observed_ms BIGINT NOT NULL,
                 completed_ms BIGINT NOT NULL, symbol TEXT NOT NULL, side TEXT NOT NULL,
@@ -431,7 +441,36 @@ class Journal:
             ON CONFLICT DO NOTHING""",(cohort,signal.setup_id,json.dumps(t),t["status"],now_ms))
         self.conn.commit()
 
-    def record_pro_idea(self, cohort, signal, now_ms, notify=False):
+    def opportunity(self, cohort, symbol, scan_ms, stage, reason, signal=None,
+                    observed_ms=None, details=None, commit=True):
+        """Append one immutable stage event per setup and scan.
+
+        Symbol-level prefilters have their own identity, never a fabricated
+        directional setup. Do not equate rejected or missing data with fills.
+        """
+        identity=signal.setup_id if signal is not None else "symbol:"+symbol
+        side=signal.side if signal is not None else None
+        strategy=signal.strategy_version if signal is not None else None
+        payload=dict(details or {})
+        if signal is not None:
+            payload.update(checks=dict(signal.checks),eligible=bool(signal.eligible),
+                           selector_context_version=getattr(signal,"research",{}).get("selector_context_version","legacy"),
+                           decision_policy_version=getattr(signal,"journal",{}).get("decision_policy_version"))
+        stamp=scan_ms if observed_ms is None else observed_ms
+        key=(cohort,identity,scan_ms,stage)
+        if self.conn is None:
+            self.memory_opportunities.setdefault(key,dict(cohort=cohort,opportunity_id=identity,
+                scan_ms=scan_ms,stage=stage,symbol=symbol,side=side,strategy=strategy,
+                observed_ms=stamp,reason=reason,details=deepcopy(payload)))
+            return
+        self.conn.execute("""INSERT INTO scalp_opportunity_events
+            (cohort,opportunity_id,scan_ms,stage,symbol,side,strategy,observed_ms,reason,details)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb) ON CONFLICT DO NOTHING""",
+            (*key,symbol,side,strategy,stamp,reason,json.dumps(payload)))
+        if commit:
+            self.conn.commit()
+
+    def record_pro_idea(self, cohort, signal, now_ms, notify=False, scan_ms=None):
         """One transaction for pro claim, paper outcome and notification intent."""
         status="queued" if notify else "silent"
         t=paper_trade(signal,now_ms)
@@ -442,11 +481,14 @@ class Journal:
                                  paired_latency_origin="common_research_decision",
                                  paired_latency_origin_ms=now_ms)
         key=(cohort,signal.setup_id)
+        scan_ms=now_ms//300000*300000 if scan_ms is None else scan_ms
         if self.conn is None:
             if key in self.memory_setups:
                 return False
             self.memory_setups.add(key)
             self.memory_trades.append(t)
+            self.opportunity(cohort,signal.symbol,scan_ms,"recorded","paper_recorded",
+                             signal,now_ms,{"notification_intent":status})
             return True
         try:
             row=self.conn.execute("""INSERT INTO scalp_setup_claims
@@ -459,6 +501,8 @@ class Journal:
                     (cohort,setup_id,trade,status,sent_at_ms)
                     VALUES (%s,%s,%s::jsonb,%s,%s)""",
                     (cohort,signal.setup_id,json.dumps(t),t["status"],now_ms))
+                self.opportunity(cohort,signal.symbol,scan_ms,"recorded","paper_recorded",
+                                 signal,now_ms,{"notification_intent":status},commit=False)
             self.conn.commit()
             return row is not None
         except Exception:
