@@ -46,9 +46,36 @@ def funding(trade, client, now_ms):
     # Wait until the outcome candle has closed before querying funding.
     if now_ms < trade["finished_at_ms"]+MINUTE+5000:
         return
+    start=trade.get("filled_at_ms")
+    if start is None:
+        start=trade["sent_at_ms"]
+    end=trade["finished_at_ms"]+MINUTE-1
     events=client.get("/fapi/v1/fundingRate",symbol=trade["symbol"],
-        startTime=trade.get("filled_at_ms") or trade["sent_at_ms"],
-        endTime=trade["finished_at_ms"]+MINUTE-1,limit=1000)
+        startTime=start,endTime=end,limit=1000)
+    if not isinstance(events,list) or len(events)>=1000:
+        p.update(costs_complete=False,funding_pending_reason="invalid_or_truncated_history")
+        return
+    try:
+        by_time={int(e["fundingTime"]):e for e in events}
+        if len(by_time)!=len(events) or any(
+                not start<=ts<=end or e.get("symbol",trade["symbol"])!=trade["symbol"]
+                for ts,e in by_time.items()):
+            raise ValueError("invalid funding history")
+        from math import isfinite
+        if any(not isfinite(float(e["fundingRate"])) or not isfinite(float(e["markPrice"]))
+                or float(e["markPrice"])<=0 for e in events):
+            raise ValueError("invalid funding value")
+    except (KeyError,TypeError,ValueError,OverflowError):
+        p.update(costs_complete=False,funding_pending_reason="invalid_funding_history")
+        return
+    expected={int(ts) for ts in p.get("funding_expected_times",[]) if start<=int(ts)<=end}
+    missing=sorted(expected-by_time.keys())
+    if missing:
+        p.update(costs_complete=False,funding_missing_times=missing,
+                 funding_pending_reason="expected_payment_not_published")
+        return
+    p.pop("funding_pending_reason",None)
+    p.pop("funding_missing_times",None)
     settle_funding(trade,events)
 
 
