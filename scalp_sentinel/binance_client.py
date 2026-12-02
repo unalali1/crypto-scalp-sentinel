@@ -13,6 +13,10 @@ class BinanceError(RuntimeError):
     pass
 
 
+class RateLimited(BinanceError):
+    """Expected pressure: retain the process-local cooldown and retry later."""
+
+
 class DataPending(BinanceError):
     """Published statistics have not caught up; skip trading and retry later."""
     def __init__(self, symbol, dataset, age_ms, count):
@@ -44,16 +48,18 @@ class BinanceClient:
     def get(self, path, **params):
         try:
             if time.monotonic() < self._blocked_until:
-                raise BinanceError('exchange_rate_limit_cooldown')
+                raise RateLimited('exchange_rate_limit_cooldown')
             remaining = getattr(self._local, 'deadline', float('inf')) - time.monotonic()
             if remaining <= 0:
                 raise BinanceError('scan_deadline')
             if not self.budget.admit(path,params):
-                raise BinanceError("local_request_budget")
+                raise RateLimited("local_request_budget")
             started=time.monotonic()
             response = self._session().get(f"{self.base_url}{path}", params=params,
                                           timeout=min(10, remaining))
-            self.budget.observe(response.headers,response.status_code,(time.monotonic()-started)*1000)
+            # Binance explicitly marks bookTicker weight headers unreliable.
+            headers={} if path.endswith("/ticker/bookTicker") else response.headers
+            self.budget.observe(headers,response.status_code,(time.monotonic()-started)*1000)
             if response.status_code in (418, 429):
                 try:
                     wait = float(response.headers.get('Retry-After', 60))
@@ -63,6 +69,7 @@ class BinanceClient:
                     wait = 3600 if response.status_code==418 else 60
                 with self._cache_lock:
                     self._blocked_until = max(self._blocked_until, time.monotonic()+max(60,wait))
+                raise RateLimited("exchange_rate_limit_cooldown")
             response.raise_for_status()
             result = response.json()
             if isinstance(result, dict) and result.get("code", 0) < 0:
