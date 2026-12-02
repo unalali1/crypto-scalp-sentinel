@@ -80,3 +80,61 @@ gate result, null construction/seed, all missing data, year and long/short
 tables, and sensitivity to 30/60/120-second manual delay and stricter limit
 fills. Paper results remain informational; no exchange orders are authorized
 by this protocol.
+
+
+## V3 prospective mature-idea protocol (Package 4)
+
+The existing v1 protocol and historical reports remain available; do not
+retroactively label old samples as a preregistered V3 study.
+
+The new offline/report-only entry point is
+`python -m scalp_sentinel.cohort_study study.json`.
+For a read-only PostgreSQL snapshot of recorded ideas and their opportunity
+ledger, use `python -m scalp_sentinel.cohort_study study.json --database`.
+The database mode uses a bounded repeatable-read, read-only transaction.
+
+Before starting a new research window, independently freeze the plan:
+study ID, freeze timestamp, future start/end UTC timestamps, common maturity
+horizon including funding publication allowance, exact 40-character code
+commit, all tested/abandoned hypothesis IDs, arm-specific execution,
+selector-context and decision-policy versions, preregistered regimes,
+random seed and at least 5,000 draws. Store the manifest in immutable
+version-controlled history before observation starts. The CLI validates
+manifest structure but cannot prove that the claimed freeze predates the
+actual experiment. This document is not a frozen live manifest.
+
+The JSON input contains `plan`, `asof_ms`, and for offline use
+`trades` and `opportunity_events`; optionally `controls` keyed by arm.
+Database mode reads only the two observation tables; the manifest and
+independently generated controls are still provided by the caller.
+
+- Primary metric: lower net R per mature recorded idea, including zero
+  for confirmed NO_ENTRY/INVALIDATED. Use identical fixed maturity cutoff
+  for every arm. Missing outcomes, expired active trades, unregistered
+  versions and incomplete costs are disclosed and veto the primary metric.
+  Complete-case mean is a diagnostic only.
+- Pair only exact prospectively recorded opportunity identities (symbol,
+  direction, setup family and closed trigger), with the same decision stamp
+  and regime. Report unmatched and incomplete pairs; do not impute zero for
+  missing ideas or treat an unpaired trade as a matched control.
+- Require at least 150 mature resolved ideas, 56-day observed span, two
+  preregistered regimes with at least 20 each, positive conservative bounds
+  under seeded 1/3/7-day calendar-block bootstrap and positive mean under
+  doubled execution allowance. Count all attempted hypotheses in alpha.
+  Require data gaps below 2%, no incomplete mature records, and positive
+  return concentration below 25% by both symbol and UTC day.
+- Matched directional controls require a separate independently generated
+  replay export with matching study ID, arm, frozen commit, policy versions,
+  opportunity identity, time, symbol and regime. For each slot provide both
+  LONG and SHORT outcomes under identical frozen assumptions; candidate
+  direction must reproduce the observed lower R. Random sign flips apply
+  to whole UTC-day blocks; the inverted control reverses each direction.
+  Both must pass the numeric criteria. The CLI cannot independently
+  authenticate external replay evidence or certify an untouched period.
+- A numerical pass is explicitly not promotion authorization. No automatic
+  promotion, Telegram routing change, or real order is triggered.
+
+The 56-day statistical evidence requirement is **not a software deployment
+gate**. The user authorized release after technical acceptance, with live
+forward observation from deployment. No real-money profitability claim or
+statistical strategy promotion follows from deployment.
