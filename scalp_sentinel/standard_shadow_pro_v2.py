@@ -141,8 +141,16 @@ def _build_v2_signal(symbol, side, strategy, five, a5, rvol, spread, tick, stop_
 
 
 def assess_pro_v2(symbol, snapshot, tick_size, btc_snapshot, cfg,
-                  premium_info=None, confluence_zones=None):
+                  premium_info=None, confluence_zones=None, context_decision_ms=None):
     """Evaluate professional v2 shadow setups (pro-sfp-v2 and pro-vcp-v2)."""
+    strict=getattr(cfg,"pro_strict_context_enabled",False)
+    context={}
+    if strict:
+        from .pro_context import validate_context
+        reasons,context=validate_context(symbol,snapshot,btc_snapshot,premium_info,
+                                         confluence_zones,context_decision_ms)
+        if reasons:
+            return [],reasons
     if snapshot.get("asof_ms") is not None:
         now = snapshot["asof_ms"]
         for tf, duration in (("5m", 300000), ("15m", 900000)):
@@ -204,7 +212,7 @@ def assess_pro_v2(symbol, snapshot, tick_size, btc_snapshot, cfg,
 
     prior_ranges = sorted(b.h - b.l for b in five[-9:-1])
     median_prior_range = (prior_ranges[3] + prior_ranges[4]) / 2
-    dvwap, dvwap_std = _daily_vwap(snapshot)
+    dvwap, dvwap_std = (context['vwap'],context['vwap_std']) if strict else _daily_vwap(snapshot)
     vwap_z = (last5.c - dvwap) / dvwap_std if dvwap is not None and dvwap_std > 0 else 0.0
     rs_bps = 0.0 if symbol == "BTCUSDT" else rs_vs_btc_bps(snapshot, btc_snapshot)
     funding_rate = float((premium_info or {}).get("funding_rate", 0.0))
@@ -226,6 +234,10 @@ def assess_pro_v2(symbol, snapshot, tick_size, btc_snapshot, cfg,
         prior_box = five[-32:-2]
         sweep_ref = min(b.l for b in prior_box) if sign == 1 else max(b.h for b in prior_box)
         htf_pools = _htf_sweep_pools(snapshot, side)
+        if strict:
+            htf_pools=[(name,level) for name,level in htf_pools if name in ('15m_pivot','1h_pivot')]
+            names=('PDL','Monday_LOW') if side=='LONG' else ('PDH','Monday_HIGH')
+            htf_pools.extend((name,context['levels'][name]) for name in names if name in context['levels'])
         wick_low = min(b.l for b in five[-2:])
         wick_high = max(b.h for b in five[-2:])
         swept_pools = [
@@ -332,6 +344,11 @@ def assess_pro_v2(symbol, snapshot, tick_size, btc_snapshot, cfg,
             },
         ))
 
+    if strict:
+        for sig in output:
+            sig.research.update(selector_context_version=context['selector_context_version'],
+                                context_asof_ms=context['context_asof_ms'],
+                                utc_reference_levels=context['levels'])
     return output, []
 
 
