@@ -70,6 +70,9 @@ def outcome_bounds(trade, close):
 def settle_funding(trade, events):
     """Apply historical rates to remaining notional at each funding timestamp."""
     p = trade["journal_json"]
+    from .execution_paths import VERSION, settle_path_funding
+    if p.get("execution_version") == VERSION and p.get("execution_paths"):
+        return settle_path_funding(trade, events)
     if p.get("net_r_low") is None:
         return
     start = trade.get("filled_at_ms") or trade["sent_at_ms"]
