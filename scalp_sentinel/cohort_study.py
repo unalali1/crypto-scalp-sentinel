@@ -37,7 +37,8 @@ def validate_plan(plan):
             or not set(arms)<=set(trials) or len(trials)<7):
         raise ValueError("all hypotheses including abandoned arms must be registered")
     if len(set(plan["regimes"]))<2 or not all(isinstance(v,dict) and
-            all(k in v for k in ("execution_version","decision_policy_version","selector_context_version"))
+            all(isinstance(v.get(k),str) and v[k] for k in
+                ("execution_version","decision_policy_version","selector_context_version"))
             for v in arms.values()):
         raise ValueError("regimes and version identities must be frozen")
     if not isinstance(plan["commit"],str) or len(plan["commit"])!=40 or any(
@@ -209,7 +210,9 @@ def cohort_report(trades,plan,arm,asof_ms,control_export=None):
                 double_cost_mean_low_r=stress if not unresolved else None,
                 block_lower_bounds=bounds,positive_gain_concentration=concentration,
                 data_gap_rate=gap_rate,matched_null=null,reasons=reasons,
-                pass_all=not reasons,
+                numeric_gates_pass=not reasons,
+                pass_all=False,
+                promotion_review_required=True,
                 external_control_provenance_requires_review=True,
                 note="Research only; no automatic promotion or release gate.")
 
@@ -260,7 +263,7 @@ def matched_null_report(trades,plan,arm,asof_ms,control_export):
     Each registered opportunity must have BOTH direction counterfactuals,
     simulated by the same frozen selection/execution policy. This function
     checks matching and arithmetic, not authenticity of external evidence.
-    One random coin per UTC-day cluster preserves intraday dependence.
+    One random sign flip per UTC-day cluster preserves the original\n    intraday side pattern and shared shocks.
     """
     validate_plan(plan)
     result=dict(verified_match=False,random_p=None,inverted_mean_r=None,
@@ -323,8 +326,8 @@ def matched_null_report(trades,plan,arm,asof_ms,control_export):
         observed+=candidate["value"]
         inverted+=values[opposite]
         day=by_day[candidate["sent_at_ms"]//DAY_MS]
-        day[0]+=values["LONG"]
-        day[1]+=values["SHORT"]
+        day[0]+=values[candidate["side"]]
+        day[1]+=values[opposite]
     if len(by_day)<56:
         return reject("insufficient_independent_day_clusters")
     rng=Random(plan["seed"])
