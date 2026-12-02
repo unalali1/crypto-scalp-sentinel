@@ -27,6 +27,12 @@ class CommonProQuoteTests(unittest.TestCase):
         self.assertEqual(final_pro_checks(sig,snap,[],cfg),"pro_final_thin_book")
 
     def test_shared_quote_after_slow_selector_and_before_notifications(self):
+        self.shared_quote_fixture(False)
+
+    def test_enabled_experiment_arms_never_add_telegram_notifications(self):
+        self.shared_quote_fixture(True)
+
+    def shared_quote_fixture(self, experiments):
         eth=_v2_snapshot("LONG",setup="sfp")
         btc=_v2_snapshot("LONG",setup="vcp")
         current=[NOW]
@@ -58,7 +64,8 @@ class CommonProQuoteTests(unittest.TestCase):
                 return {}
         cfg=_pro_cfg(symbols=("ETHUSDT","BTCUSDT"),dry_run=False,pro_telegram_enabled=True,
                      standard_pro_v2_shadow=True,pro_telegram_cohort=PRO_V2_COHORT,
-                     telegram_token="tok",telegram_chat_id="chat",database_url="")
+                     telegram_token="tok",telegram_chat_id="chat",database_url="",
+                     pro_paired_experiments_enabled=experiments)
         with patch("scalp_sentinel.main.Cooldowns",side_effect=lambda *a:Cooldowns("",True)):
             r=Runner(cfg,Client())
         try:
@@ -75,6 +82,11 @@ class CommonProQuoteTests(unittest.TestCase):
             v2=[t for t in r.journal.memory_trades if t["cohort"]==PRO_V2_COHORT]
             self.assertEqual(len(v1),2)
             self.assertEqual(len(v2),2)
+            experimental=[t for t in r.journal.memory_trades if "-exp-" in t["cohort"]]
+            self.assertEqual(len(experimental),8 if experiments else 0)
+            for t in experimental:
+                self.assertEqual(t["journal_json"]["notification_delivery"],"silent")
+                self.assertEqual(t["sent_at_ms"],NOW+16000)
             self.assertEqual(quotes[-1],NOW+16000)
             self.assertEqual(order[-3:],["book","telegram","telegram"])
             for t in v1+v2:
