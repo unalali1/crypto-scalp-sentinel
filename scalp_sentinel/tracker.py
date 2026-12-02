@@ -49,6 +49,7 @@ def init_db(conn):
     conn.execute(DDL)
     conn.execute("ALTER TABLE scalp_signal_outcomes ADD COLUMN IF NOT EXISTS strategy_version TEXT NOT NULL DEFAULT 'v1'")
     conn.execute("ALTER TABLE scalp_signal_outcomes ADD COLUMN IF NOT EXISTS journal_json JSONB NOT NULL DEFAULT '{}'")
+    conn.execute("ALTER TABLE scalp_signal_outcomes ADD COLUMN IF NOT EXISTS tracking_attempt_ms BIGINT NOT NULL DEFAULT 0")
     # Independent standard strategies may recommend the same symbol/side/bar.
     # Install the wider key before removing the old restriction, in one
     # transaction; existing outcomes and their IDs are preserved.
@@ -340,6 +341,26 @@ def _persist(conn, trade):
     conn.commit()
 
 
+def closed_tracking_prefix(bars,start,end):
+    """Advance only contiguous, validated closed minute evidence."""
+    cursor=start
+    out=[]
+    for b in bars:
+        try:
+            if int(b[0])!=cursor or cursor>end:
+                break
+            if len(b)>6 and int(b[6])+1!=cursor+MINUTE:
+                break
+            o,h,l,c=map(float,b[1:5])
+            if not all(isfinite(x) and x>0 for x in (o,h,l,c)) or not l<=min(o,c)<=max(o,c)<=h:
+                break
+        except (ValueError,TypeError,IndexError,OverflowError):
+            break
+        out.append(b)
+        cursor+=MINUTE
+    return out, cursor if cursor<=end else None
+
+
 def track_signals(database_url, client, now_ms=None, initialize=True, budget_seconds=40):
     """Resume every outstanding signal from its saved 1m candle cursor.
 
@@ -356,7 +377,7 @@ def track_signals(database_url, client, now_ms=None, initialize=True, budget_sec
         rows = conn.execute(
             "SELECT " + ",".join(COLUMNS) +
             " FROM scalp_signal_outcomes WHERE status IN (%s,%s,%s)"
-            " ORDER BY sent_at_ms ASC LIMIT 200", ACTIVE,
+            " ORDER BY tracking_attempt_ms ASC, CASE WHEN status='AWAITING_ENTRY' THEN 1 ELSE 0 END, last_checked_ms ASC, id ASC LIMIT 200", ACTIVE,
         ).fetchall()
         resolved = 0
         deadline=time.monotonic()+budget_seconds
@@ -366,8 +387,10 @@ def track_signals(database_url, client, now_ms=None, initialize=True, budget_sec
                 break
             trade = dict(zip(COLUMNS, row))
             try:
-                for _ in range(4):  # bounded work per signal; next cron resumes
-                    if time.monotonic()>=deadline:
+                conn.execute("UPDATE scalp_signal_outcomes SET tracking_attempt_ms=%s WHERE id=%s",(now_ms,trade["id"]))
+                conn.commit()
+                for _ in range(2):  # bounded work per signal; next cron resumes
+                    if time.monotonic()+10>=deadline:
                         break
                     start = trade["last_checked_ms"] + MINUTE
                     if start > last_closed_open or trade["status"] not in ACTIVE:
@@ -378,13 +401,19 @@ def track_signals(database_url, client, now_ms=None, initialize=True, budget_sec
                         interval="1m", startTime=start,
                         endTime=end + MINUTE - 1, limit=1000,
                     )
-                    bars = [b for b in bars if start <= int(b[0]) <= end]
-                    if not bars:
-                        log.warning("no_history symbol=%s id=%s", trade["symbol"], trade["id"])
-                        break
-                    previous = trade["status"]
-                    trade = advance_trade(trade, bars, agg_loader=agg_loader)
+                    bars,gap=closed_tracking_prefix(bars,start,end)
+                    if bars:
+                        trade = advance_trade(trade, bars, agg_loader=agg_loader)
+                    p=trade.setdefault("journal_json",{})
+                    if gap is not None and trade["status"] in ACTIVE:
+                        p.update(tracking_gap_ms=gap,tracking_gap_reason="missing_or_invalid_closed_minute",
+                                 tracking_gap_observed_ms=now_ms)
+                    else:
+                        p.pop("tracking_gap_ms",None)
+                        p.pop("tracking_gap_reason",None)
                     _persist(conn, trade)
+                    if not bars:
+                        break
                     if trade["status"] not in ACTIVE:
                         resolved += 1
                         log.info("outcome id=%s symbol=%s side=%s result=%s tp1=%s tp2=%s",
