@@ -8,6 +8,7 @@ import json
 import logging
 import time
 from math import isfinite
+from decimal import Decimal
 
 log = logging.getLogger("sentinel.tracker")
 MINUTE = 60_000
@@ -95,6 +96,19 @@ def touched(low, high, level):
     return low <= level <= high
 
 
+def limit_fillable(low, high, entry, short, policy):
+    """Use one eligibility predicate for both invalidation and simulated fill."""
+    penetration = policy.get('fill_penetration', 0)
+    if penetration:
+        edge = Decimal(str(high if short else low))
+        level = Decimal(str(entry))
+        step = Decimal(str(penetration))
+        return edge >= level + step if short else edge <= level - step
+    return touched(low, high, entry) or (
+        policy.get('entry_mode') == 'passive_limit' and
+        (low > entry if short else high < entry))
+
+
 def advance_trade(trade, candles):
     """Pure, deterministic state transition for ordered, closed 1m candles.
 
@@ -146,8 +160,7 @@ def advance_trade(trade, candles):
                 trade.update(entry_price=fill,filled_at_ms=opened,status='OPEN')
                 entry=fill
                 state='OPEN'
-        limit_reached=touched(low,high,entry) or (
-            policy.get('entry_mode')=='passive_limit' and (low>entry if short else high<entry))
+        limit_reached=limit_fillable(low, high, entry, short, policy)
         if state == "AWAITING_ENTRY":
             if opened >= entry_deadline or (policy.get("cost_model") and opened+MINUTE>entry_deadline):
                 trade["status"] = "NO_ENTRY"
@@ -157,8 +170,7 @@ def advance_trade(trade, candles):
                               and (low <= tp1 if short else high >= tp1))) and not limit_reached:
                 trade["status"] = "INVALIDATED"
                 trade["finished_at_ms"] = opened
-            elif limit_reached and (not policy.get('fill_penetration') or
-                  (high >= entry+policy['fill_penetration'] if short else low <= entry-policy['fill_penetration'])):
+            elif limit_reached:
                 # Entry was reached; only subsequent candles can establish a
                 # defensible stop or target when the entry is intrabar.
                 if ((high >= stop if short else low <= stop)
@@ -238,8 +250,12 @@ def advance_trade(trade, candles):
             sign = -1 if short else 1
             risk = abs(entry - stop)
             if risk:
-                policy["mfe_r"] = max(policy.get("mfe_r", 0), sign * ((low if short else high) - entry) / risk)
-                policy["mae_r"] = max(policy.get("mae_r", 0), -sign * ((high if short else low) - entry) / risk)
+                # Scheduled timeout happens at the open, before later extremes.
+                excursion_low, excursion_high = low, high
+                if "TIMEOUT" in trade["status"] and policy.get("cost_model"):
+                    excursion_low = excursion_high = float(candle[1])
+                policy["mfe_r"] = max(policy.get("mfe_r", 0), sign * ((excursion_low if short else excursion_high) - entry) / risk)
+                policy["mae_r"] = max(policy.get("mae_r", 0), -sign * ((excursion_high if short else excursion_low) - entry) / risk)
         if trade["status"] not in ACTIVE:
             if policy.get("cost_model"):
                 from .performance import outcome_bounds
@@ -254,10 +270,10 @@ def advance_trade(trade, candles):
 def _persist(conn, trade):
     conn.execute(
         """UPDATE scalp_signal_outcomes SET
-        status=%s, filled_at_ms=%s, tp1_at_ms=%s, tp2_at_ms=%s,
+        entry_price=%s, status=%s, filled_at_ms=%s, tp1_at_ms=%s, tp2_at_ms=%s,
         stop_at_ms=%s, last_checked_ms=%s, finished_at_ms=%s,
         journal_json=%s::jsonb, updated_at=NOW() WHERE id=%s""",
-        (trade["status"], trade["filled_at_ms"], trade["tp1_at_ms"],
+        (trade["entry_price"], trade["status"], trade["filled_at_ms"], trade["tp1_at_ms"],
          trade["tp2_at_ms"], trade["stop_at_ms"], trade["last_checked_ms"],
          trade["finished_at_ms"], json.dumps(trade.get("journal_json", {})), trade["id"]),
     )
