@@ -479,6 +479,8 @@ class Runner:
                 continue
             sig.journal.update(shadow_only=True,notification_policy='pro-shadow-v1')
             self.journal.add_shadow(PRO_COHORT,sig,decision_ms)
+            if getattr(self.cfg,'pro_path_shadow_enabled',False):
+                self.journal.add_path_shadow(PRO_COHORT,sig,decision_ms)
             recorded+=1
             tg_cohort=getattr(self.cfg,'pro_telegram_cohort','standard-pro-v2')
             if getattr(self.cfg,'pro_telegram_enabled',False) and tg_cohort in (PRO_COHORT,'both') and not self.cfg.dry_run:
@@ -566,6 +568,8 @@ class Runner:
                 continue
             sig.journal.update(shadow_only=True,notification_policy='pro-shadow-v2')
             self.journal.add_shadow(PRO_V2_COHORT,sig,decision_ms)
+            if getattr(self.cfg,'pro_path_shadow_enabled',False):
+                self.journal.add_path_shadow(PRO_V2_COHORT,sig,decision_ms)
             recorded+=1
             if getattr(self.cfg,'pro_telegram_enabled',False) and tg_cohort in (PRO_V2_COHORT,'both') and not self.cfg.dry_run:
                 try:
