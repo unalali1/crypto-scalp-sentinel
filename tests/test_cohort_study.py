@@ -98,7 +98,8 @@ class CohortStudyTests(unittest.TestCase):
         self.assertLess(null["random_p"],.05/8)
         self.assertAlmostEqual(null["inverted_mean_r"],-.2)
         r=cohort_report(rows,plan(),"A",ASOF,export)
-        self.assertTrue(r["pass_all"],r["reasons"])
+        self.assertTrue(r["numeric_gates_pass"],r["reasons"])
+        self.assertFalse(r["pass_all"])  # external provenance still requires independent review
         self.assertTrue(r["external_control_provenance_requires_review"])
         export["rows"].pop()
         self.assertFalse(matched_null_report(rows,plan(),"A",ASOF,export)["passed"])
