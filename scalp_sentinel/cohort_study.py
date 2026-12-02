@@ -96,12 +96,16 @@ def mature_rows(trades,plan,arm,asof_ms):
             low=_number(p.get("net_r_low"))
             high=_number(p.get("net_r_high"))
             cost=_number(p.get("execution_cost_r_high",p.get("execution_cost_r")))
-            if p.get("costs_complete") is not True or low is None or high is None or low>high or cost is None or cost<0:
+            embedded=_number(p.get("entry_friction_r",0.0))
+            if p.get("entry_friction_embedded") and "entry_friction_r" not in p:
+                embedded=None
+            if (p.get("costs_complete") is not True or low is None or high is None or low>high
+                    or cost is None or cost<0 or embedded is None or embedded<0):
                 row["reason"]="incomplete_economics"
             else:
                 # Subtract the largest possible additional execution allowance
                 # from the conservative net lower bound. Funding unchanged.
-                row.update(value=low,stress=low-cost)
+                row.update(value=low,stress=low-cost-embedded)
         if row["reason"]:
             issues[row["reason"]]+=1
     return rows,issues,recent,end
