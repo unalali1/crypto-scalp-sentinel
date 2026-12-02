@@ -2,8 +2,32 @@
 from collections import defaultdict
 
 
+def partial_path_economics(trade):
+    """Actual weighted exit notional and net R for each completed TP1 path."""
+    p = trade["journal_json"]
+    entry = trade["entry_price"]
+    risk = abs(entry-trade["stop_price"])
+    sign = -1 if trade["side"] == "SHORT" else 1
+    fraction = p.get("tp1_fraction", .5)
+    results = []
+    for path in p["partial_exit_paths"]:
+        notional = fraction*trade["tp1_price"] + (1-fraction)*path["price"]
+        gross = sign*(notional-entry)/risk
+        cost = (entry*p["fee_bps"] + notional*(p["fee_bps"]+p["exit_friction_bps"]))/10000/risk
+        results.append((path,gross,cost,gross-cost))
+    return results
+
+
 def outcome_bounds(trade, close):
     p = trade.get("journal_json") or {}
+    if p.get("partial_exit_paths") and not p.get("partial_path_pending"):
+        paths = partial_path_economics(trade)
+        return dict(gross_r_low=min(x[1] for x in paths),
+                    gross_r_high=max(x[1] for x in paths),
+                    execution_cost_r=max(x[2] for x in paths),
+                    execution_cost_r_low=min(x[2] for x in paths),
+                    net_r_low=min(x[3] for x in paths),
+                    net_r_high=max(x[3] for x in paths), costs_complete=False)
     entry, stop = trade["entry_price"], trade["stop_price"]
     risk = abs(entry - stop)
     side = -1 if trade["side"] == "SHORT" else 1
@@ -52,6 +76,35 @@ def settle_funding(trade, events):
     end = trade["finished_at_ms"] + 60000
     risk = abs(trade["entry_price"] - trade["stop_price"])
     sign = -1 if trade["side"] == "SHORT" else 1
+    if p.get("partial_exit_paths") and not p.get("partial_path_pending"):
+        # Settle each feasible path separately; a closed remainder cannot
+        # pay funding in a subsequent minute. Same-minute ordering is unknown.
+        tp = trade["tp1_at_ms"]
+        remaining = 1-p.get("tp1_fraction", .5)
+        bounds = []
+        funding_bounds = []
+        for path, gross, cost, net in partial_path_economics(trade):
+            lo = hi = 0.0
+            for event in events:
+                ts = int(event["fundingTime"])
+                if not start <= ts < path["time"]+60000:
+                    continue
+                qlo = qhi = 1.0 if ts < tp else remaining
+                if tp <= ts < tp+60000:
+                    qlo, qhi = remaining, 1.0
+                if ts < start+60000 or ts >= path["time"]:
+                    qlo = 0.0
+                value = sign*float(event["fundingRate"])*float(event["markPrice"])/risk
+                lo += min(value*qlo,value*qhi)
+                hi += max(value*qlo,value*qhi)
+            bounds.append((net-hi,net-lo))
+            funding_bounds.append((lo,hi))
+        p.update(net_r_low=min(x[0] for x in bounds),
+                 net_r_high=max(x[1] for x in bounds),
+                 funding_r_low=min(x[0] for x in funding_bounds),
+                 funding_r_high=max(x[1] for x in funding_bounds),
+                 costs_complete=True)
+        return
     # Same-minute fills/exits/TP1 cannot be ordered against funding either.
     low_cost = high_cost = 0.0
     for event in events:
