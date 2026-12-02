@@ -109,7 +109,7 @@ def limit_fillable(low, high, entry, short, policy):
         (low > entry if short else high < entry))
 
 
-def advance_trade(trade, candles):
+def advance_trade(trade, candles, agg_loader=None):
     """Pure, deterministic state transition for ordered, closed 1m candles.
 
     Returns an updated copy. Candle data is the Binance kline array format.
@@ -118,7 +118,7 @@ def advance_trade(trade, candles):
     """
     from .execution_paths import VERSION, advance_paths
     if (trade.get("journal_json") or {}).get("execution_version") == VERSION:
-        return advance_paths(trade, candles)
+        return advance_paths(trade, candles, agg_loader=agg_loader)
     trade = dict(trade)
     trade["journal_json"] = dict(trade.get("journal_json") or {})
     policy = trade["journal_json"]
@@ -314,6 +314,19 @@ def advance_trade(trade, candles):
     return trade
 
 
+def bounded_agg_loader(client, deadline=None, max_requests=2):
+    """Bound costly aggregate requests per tracking cycle; fall back to OHLC."""
+    remaining=max_requests
+    def load(symbol, ts):
+        nonlocal remaining
+        if remaining<=0 or (deadline is not None and time.monotonic()+10>=deadline):
+            return None
+        remaining-=1
+        return client.get("/fapi/v1/aggTrades",symbol=symbol,startTime=ts,
+                          endTime=ts+MINUTE-1,limit=1000)
+    return load
+
+
 def _persist(conn, trade):
     conn.execute(
         """UPDATE scalp_signal_outcomes SET
@@ -347,6 +360,7 @@ def track_signals(database_url, client, now_ms=None, initialize=True, budget_sec
         ).fetchall()
         resolved = 0
         deadline=time.monotonic()+budget_seconds
+        agg_loader=bounded_agg_loader(client,deadline)
         for row in rows:
             if time.monotonic()>=deadline:
                 break
@@ -369,7 +383,7 @@ def track_signals(database_url, client, now_ms=None, initialize=True, budget_sec
                         log.warning("no_history symbol=%s id=%s", trade["symbol"], trade["id"])
                         break
                     previous = trade["status"]
-                    trade = advance_trade(trade, bars)
+                    trade = advance_trade(trade, bars, agg_loader=agg_loader)
                     _persist(conn, trade)
                     if trade["status"] not in ACTIVE:
                         resolved += 1
