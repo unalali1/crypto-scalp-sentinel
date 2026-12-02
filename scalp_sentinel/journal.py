@@ -431,6 +431,40 @@ class Journal:
             ON CONFLICT DO NOTHING""",(cohort,signal.setup_id,json.dumps(t),t["status"],now_ms))
         self.conn.commit()
 
+    def add_path_shadow(self, parent_cohort, signal, now_ms):
+        """Independent silent paired execution arm; no parent claim or budget."""
+        from .execution_paths import VERSION
+        if signal.journal.get("entry_mode")!="passive_limit":
+            return False
+        cohort=parent_cohort+"-path-v3"
+        paired=deepcopy(signal)
+        paired.journal.update(execution_version=VERSION,
+                              parent_cohort=parent_cohort,
+                              parent_setup=signal.setup_id,
+                              experiment_version="paired-path-v3",
+                              paired_comparison=True, shadow_only=True,
+                              notification_policy="silent-path-v3")
+        trade=paper_trade(paired,now_ms)
+        trade.update(cohort=cohort,strategy_version=cohort)
+        key=(cohort,signal.setup_id)
+        if self.conn is None:
+            if key in self.memory_setups:
+                return False
+            self.memory_setups.add(key)
+            self.memory_trades.append(trade)
+            return True
+        try:
+            row=self.conn.execute("""INSERT INTO scalp_shadow_outcomes
+                (cohort,setup_id,trade,status,sent_at_ms)
+                VALUES (%s,%s,%s::jsonb,%s,%s)
+                ON CONFLICT DO NOTHING RETURNING setup_id""",
+                (cohort,signal.setup_id,json.dumps(trade),trade["status"],now_ms)).fetchone()
+            self.conn.commit()
+            return row is not None
+        except Exception:
+            self.conn.rollback()
+            raise
+
     def add_swing_shadow(self, signal, now_ms):
         """Atomically deduplicate and persist a paper swing; never sends alerts."""
         cohort="swing-shadow"
