@@ -104,6 +104,18 @@ class ProExperimentTests(unittest.TestCase):
         self.assertEqual(p["markout_state"],"complete")
         self.assertEqual(p["markout_r"],{"1":1,"5":1,"15":1})
 
+    def test_overlapping_liquidity_pools_are_not_summed_as_independent_ideas(self):
+        from scalp_sentinel.forward_report import experiment_diagnostics
+        s=signal(strategy="pro-sfp-v2")
+        s.journal.update(local_5m_swept=True,swept_pools=["PDL","1h_pivot","PDL"])
+        j=Journal()
+        j.record_experiment_arms(sfp_arms(s,1000),1000,0)
+        rows=experiment_diagnostics(j.memory_trades)
+        self.assertEqual(len(rows),8)
+        self.assertEqual(sum(r["ideas"] for r in rows if r["pool"]=="ALL"),2)
+        self.assertEqual({r["pool"] for r in rows},{"ALL","PDL","1h_pivot","local_5m"})
+        self.assertTrue(all(r["complete_case_mean_low_r"] is None for r in rows))
+
     def test_fixed_stop_exit_is_distinct(self):
         s=dict(vcp_arms(signal(),1000,SimpleNamespace(pro_max_cost_r=.25)))[VCP_PREFIX+"exit-fixed-stop"]
         t=paper_trade(s,1000)
