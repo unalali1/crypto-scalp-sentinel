@@ -140,3 +140,46 @@ def prepare_standard(signal, book, now_ms, cfg):
             note='Indicative quote; delayed fill is tracked separately; no guaranteed execution'))
     signal.journal.update(risk_plan(entry,signal.stop,cost_r,cfg))
     return None
+
+
+def final_pro_checks(signal, snapshot, zones, cfg):
+    """Revalidate the selected entry against the common final executable quote.
+
+    This is a separate, recorded decision-policy revision; selector inputs
+    and the original strategy revision remain available for historical replay.
+    """
+    from .standard_shadow_pro import _room_r
+    from .standard_shadow_pro_v2 import htf_confluence_context
+
+    p=signal.journal
+    risk=abs(signal.entry-signal.stop)
+    if risk<=0:
+        return "invalid_stop"
+    try:
+        volume=float(snapshot["ticker"]["quoteVolume"])
+    except (KeyError,TypeError,ValueError,OverflowError):
+        return "missing_quote_volume"
+    if not isfinite(volume) or volume<cfg.pro_min_quote_volume_usdt:
+        return "pro_final_quote_volume"
+    if p["top_book_notional_usdt"]<2500.0:
+        return "pro_final_thin_book"
+    if p["spread_bps"]>cfg.pro_max_spread_bps:
+        return "pro_final_spread"
+    if abs(signal.entry-p["reference_entry"])>cfg.max_entry_drift_atr*signal.atr5:
+        return "pro_final_entry_drift"
+    if not (.55<=risk/signal.atr5<=2.50 and risk/signal.entry<=.015
+            and .001<=signal.atr5/signal.entry<=.025):
+        return "pro_final_stop_atr"
+    if p["estimated_cost_r"]>cfg.pro_max_cost_r:
+        return "cost_to_risk"
+    room=_room_r(signal.side,signal.entry,risk,snapshot)
+    if room<1.15:
+        return "pro_final_structure_room"
+    context,blocked=htf_confluence_context(signal.side,signal.entry,risk,zones)
+    if blocked:
+        return "pro_final_htf_wall"
+    p.update(room_to_structure_r=round(room,3),final_htf_context=context,
+             final_quote_volume_usdt=volume,
+             decision_policy_version="pro-common-quote-v1",
+             final_min_book_notional_usdt=2500.0)
+    return None
