@@ -368,3 +368,50 @@ def observable_zones(zones):
     return [dict(z,zone_id=z["alert_id"],zone_key=z["alert_id"],
                  low=z["zone_low"],high=z["zone_high"],atr1h=z["atr"],
                  hysteresis_version="htf-v2") for z in zones]
+
+
+def context_response(alert, hourly_rows, asof_ms, horizons=(1,4,24)):
+    """Read-only directional response in ATR units after the alert.
+
+    Start at the first full UTC hour at/after the recorded alert. Require
+    every closed bar through the fixed horizon. This measures subsequent
+    price response, not entry/exit economics or strategy profitability.
+    """
+    hour=3600000
+    details=alert.get("context_details",alert)
+    stamp=alert.get("detected_ms")
+    try:
+        price=float(details["price"])
+        atr=float(details["atr1h"])
+        side=details["side"]
+        if not isinstance(stamp,int) or side not in ("LONG","SHORT") or not all(isfinite(x) and x>0 for x in (price,atr)):
+            raise ValueError("invalid alert")
+    except (KeyError,TypeError,ValueError,OverflowError):
+        return {"available":False,"reason":"missing_alert_evidence"}
+    start=(stamp+hour-1)//hour*hour
+    sign=1 if side=="LONG" else -1
+    out={}
+    for n in horizons:
+        end=start+n*hour
+        if end>asof_ms:
+            out[str(n)]={"status":"not_mature"}
+            continue
+        try:
+            rows=[r for r in hourly_rows if start<=int(r[0])<end]
+            if len(rows)!=n or [int(r[0]) for r in rows]!=list(range(start,end,hour)):
+                raise ValueError("missing hour")
+            for r in rows:
+                o,h,l,c,v=map(float,r[1:6])
+                if int(r[6])+1!=int(r[0])+hour or not all(isfinite(x) for x in (o,h,l,c,v)) or l<=0 or v<0 or not l<=min(o,c)<=max(o,c)<=h:
+                    raise ValueError("invalid hour")
+            highs=[float(r[2]) for r in rows]
+            lows=[float(r[3]) for r in rows]
+            favorable=(max(highs)-price if sign==1 else price-min(lows))/atr
+            adverse=(price-min(lows) if sign==1 else max(highs)-price)/atr
+            out[str(n)]={"status":"complete","directional_close_atr":sign*(float(rows[-1][4])-price)/atr,
+                         "favorable_excursion_atr":max(0,favorable),
+                         "adverse_excursion_atr":max(0,adverse)}
+        except (TypeError,ValueError,IndexError,OverflowError):
+            out[str(n)]={"status":"missing_or_invalid_history"}
+    return dict(available=True,start_ms=start,horizons=out,
+                note="Observed price response only; partial first hour excluded; no order simulation.")
