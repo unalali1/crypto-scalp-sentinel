@@ -733,6 +733,24 @@ class Runner:
                     missing_history+=1
                 ctx_snap[tf]=valid
             zones=detect_confluences(sym,ctx_snap,tick,max_age=24,max_distance_atr=None,asof_ms=observed)
+            if zones and "1h" not in ctx_snap and hasattr(self.client,"hourly_candles"):
+                try:
+                    ctx_snap["1h"]=self.client.hourly_candles(sym,observed)
+                except Exception:
+                    ctx_snap["1h"]=[]
+            if zones:
+                levels=detect_price_zones(sym,ctx_snap,tick,asof_ms=observed)
+                for zone in zones:
+                    # Add existing structural sources as context only; no
+                    # extra notifications and no change to the divergence ID.
+                    zone["structural_sources"]=sorted({source
+                        for level in levels
+                        if level["low"]<=zone["zone_high"] and level["high"]>=zone["zone_low"]
+                        for source in level["sources"]})
+                    zone["structural_history_complete"]=dict(
+                        fib_1h=bool(closed_context_rows(ctx_snap.get("1h",[]),"1h",observed,300)),
+                        fib_4h=len(ctx_snap["4h"])>=300,
+                        sma_200d=len(ctx_snap["1d"])>=200)
             all_zones=observable_zones(zones)
             observed_zones+=len(all_zones)
             # Crucial: observe distant zones as well as near zones.
