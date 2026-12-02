@@ -156,6 +156,28 @@ class PostgresForward(unittest.TestCase):
         r2.storage.conn.commit()
         self.assertEqual(count,1)
 
+    def test_experiment_group_atomic_rollback_and_idempotency(self):
+        from scalp_sentinel.pro_experiments import vcp_arms,VCP_PREFIX
+        from test_pro_experiments import signal as experiment_signal
+        c=self.storage(); j=Journal(c.conn)
+        arms=vcp_arms(experiment_signal(),NOW,SimpleNamespace(pro_max_cost_r=.25))
+        c.conn.execute("ALTER TABLE scalp_shadow_outcomes ADD CONSTRAINT reject_exp CHECK (cohort<>'standard-pro-v2-exp-vcp-market-60')")
+        c.conn.commit()
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            j.record_experiment_arms(arms,NOW,NOW)
+        self.assertEqual(c.conn.execute("SELECT count(*) FROM scalp_shadow_outcomes").fetchone()[0],0)
+        self.assertEqual(c.conn.execute("SELECT count(*) FROM scalp_opportunity_events").fetchone()[0],0)
+        c.conn.execute("ALTER TABLE scalp_shadow_outcomes DROP CONSTRAINT reject_exp")
+        c.conn.commit()
+        self.assertEqual(j.record_experiment_arms(arms,NOW,NOW),6)
+        c2=self.storage(); j2=Journal(c2.conn)
+        self.assertEqual(j2.record_experiment_arms(arms,NOW+1000,NOW),0)
+        rows=c2.conn.execute("SELECT cohort,trade FROM scalp_shadow_outcomes").fetchall()
+        self.assertEqual(len(rows),6)
+        self.assertTrue(all(t["sent_at_ms"]==NOW and t["journal_json"]["notification_delivery"]=="silent" for _,t in rows))
+        self.assertEqual(c2.conn.execute("SELECT count(*) FROM scalp_opportunity_events").fetchone()[0],6)
+        c2.conn.commit()
+
     def test_cohort_study_reads_outcome_and_ledger_in_read_only_transaction(self):
         from scalp_sentinel.cohort_study import read_study_inputs
         from test_cohort_study import plan, START, HORIZON, VERSIONS
