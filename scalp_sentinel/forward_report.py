@@ -165,6 +165,32 @@ def experiment_diagnostics(trades):
     return out
 
 
+def confluence_diagnostics(conn,start,end):
+    """Read context-only event metrics; no paper trade/return inference."""
+    events=conn.execute("""SELECT symbol,delivery,context_details FROM scalp_price_zone_alerts
+        WHERE alert_type='htf-proximity' AND detected_ms >= %s AND detected_ms < %s
+        ORDER BY detected_ms LIMIT 100001""",(start,end)).fetchall()
+    if len(events)>100000:
+        return {"available":False,"reason":"window_exceeds_report_capacity"}
+    groups=defaultdict(list)
+    for symbol,delivery,details in events:
+        groups[(details.get("timeframe","unknown"),details.get("side","unknown"))].append((symbol,delivery,details))
+    result=[]
+    for (tf,side),rows in sorted(groups.items()):
+        distances=[d["distance_pct"] for _,_,d in rows if isinstance(d.get("distance_pct"),(int,float))]
+        result.append(dict(timeframe=tf,side=side,alerts=len(rows),symbols=len({s for s,_,_ in rows}),
+            delivery_counts=dict(Counter(status for _,status,_ in rows)),
+            zone_inside=sum(d.get("distance")==0 for _,_,d in rows),
+            structural_overlap=sum(bool(d.get("structural_sources")) for _,_,d in rows),
+            mean_distance_pct=sum(distances)/len(distances) if distances else None))
+    # Cumulative state counters, not a reconstruction of past daily counts.
+    state=conn.execute("""SELECT count(*),COALESCE(sum(rearm_count),0),COALESCE(sum(observation_count),0)
+        FROM scalp_price_zone_state WHERE zone_key LIKE '%%:4h:%%' OR zone_key LIKE '%%:1d:%%'""").fetchone()
+    return dict(available=True,groups=result,cumulative_state=dict(zones=state[0],
+        rearms=int(state[1]),observations=int(state[2])),
+        note="Context-only alerts; state counters cumulative, not period-specific; no trading returns.")
+
+
 def read_window(conn,start,end,threshold=60):
     rows=conn.execute('SELECT '+','.join(COLUMNS)+''' FROM scalp_signal_outcomes
         WHERE sent_at_ms >= %s AND sent_at_ms < %s
@@ -172,8 +198,10 @@ def read_window(conn,start,end,threshold=60):
     trades=[dict(zip(COLUMNS,row)) for row in rows]
     scans=[r[0] for r in conn.execute('SELECT metrics FROM scalp_standard_scans WHERE observed_ms >= %s AND observed_ms < %s ORDER BY observed_ms',(start,end)).fetchall()]
     shadows=[r[0] for r in conn.execute("SELECT trade FROM scalp_shadow_outcomes WHERE cohort LIKE 'standard-%%' AND sent_at_ms >= %s AND sent_at_ms < %s",(start,end)).fetchall()]
+    context=confluence_diagnostics(conn,start,end)
     conn.commit()
     report=summarize_window(trades,scans,start,end)
+    report["htf_context_diagnostics"]=context
     low=[t for t in shadows if t.get('journal_json',{}).get('score_group')=='below'
          and t.get('journal_json',{}).get('notification_policy')=='technical-score-v1']
     paired=[t for t in shadows if t not in low]
