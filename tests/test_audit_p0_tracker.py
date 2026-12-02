@@ -1,0 +1,58 @@
+"""Audit regressions. Synthetic closed candles; no live services."""
+import unittest
+from scalp_sentinel.tracker import MINUTE, advance_trade
+
+
+def trade(side="LONG", status="OPEN"):
+    s = 1 if side == "LONG" else -1
+    return dict(id=1, symbol="TEST", side=side, strategy_version="pro-sfp-v2",
+                sent_at_ms=0, entry_price=100, stop_price=100-s,
+                tp1_price=100+s, tp2_price=100+s*1.8, status=status,
+                filled_at_ms=0 if status == "OPEN" else None,
+                tp1_at_ms=None, tp2_at_ms=None, stop_at_ms=None,
+                last_checked_ms=0, finished_at_ms=None,
+                journal_json=dict(cost_model="paper-v2", entry_mode="passive_limit",
+                                  reference_entry=100, fill_penetration=.01,
+                                  tp1_fraction=.6, be_stop_price=100+s*.13,
+                                  fee_bps=5, exit_friction_bps=3,
+                                  invalidate_target_before_entry=True))
+
+
+def bar(i, o, h, l, c):
+    return [i*MINUTE, str(o), str(h), str(l), str(c)]
+
+
+class AuditTrackerTests(unittest.TestCase):
+    def test_tp1_ambiguous_gap_lower_bound(self):
+        t = trade()
+        bars = [bar(1,100.5,101.2,100.05,101.1),
+                bar(2,96,96.2,95.8,96.1)]
+        out = advance_trade(t, bars)
+        self.assertLessEqual(out["journal_json"]["net_r_low"], -1.1292 + 1e-9)
+        self.assertIsNone(out["tp2_at_ms"])
+
+    def test_touch_without_penetration_cannot_prevent_target_invalidation(self):
+        for side, first, second in (
+            ("LONG",bar(1,100.5,101.1,100,100.5),bar(2,100,100.2,99.9,100)),
+            ("SHORT",bar(1,99.5,100,98.9,99.5),bar(2,100,100.1,99.8,100)),
+        ):
+            with self.subTest(side=side):
+                out = advance_trade(trade(side,"AWAITING_ENTRY"), [first,second])
+                self.assertEqual(out["status"],"INVALIDATED")
+                self.assertIsNone(out["filled_at_ms"])
+
+    def test_timeout_open_excludes_later_extrema(self):
+        for side in ("LONG","SHORT"):
+            with self.subTest(side=side):
+                t = trade(side)
+                t["journal_json"]["max_hold_ms"] = MINUTE
+                s = 1 if side == "LONG" else -1
+                out = advance_trade(t,[bar(1,100+s*.1,100+(4 if s==1 else 3),
+                                           100-(3 if s==1 else 4),100)])
+                self.assertEqual(out["status"],"TIMEOUT")
+                self.assertAlmostEqual(out["journal_json"]["mfe_r"],.1)
+                self.assertEqual(out["journal_json"]["mae_r"],0)
+
+
+if __name__ == "__main__":
+    unittest.main()
