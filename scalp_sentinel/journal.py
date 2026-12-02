@@ -4,7 +4,7 @@ import json
 import logging
 import time
 from copy import deepcopy
-from .tracker import ACTIVE, MINUTE, advance_trade, COLUMNS, _persist, bounded_agg_loader, closed_tracking_prefix
+from .tracker import ACTIVE, MINUTE, advance_trade, COLUMNS, _persist, bounded_agg_loader, TrackingHistory
 from .performance import settle_funding
 
 log=logging.getLogger("sentinel.journal")
@@ -20,7 +20,8 @@ def paper_trade(signal, now_ms):
         journal_json=dict(signal.journal))
 
 
-def catch_up(trade, client, now_ms, agg_loader=None, deadline=None):
+def catch_up(trade, client, now_ms, agg_loader=None, deadline=None, history=None):
+    history=history if history is not None else TrackingHistory(client)
     last=((now_ms-2000)//MINUTE-1)*MINUTE
     for _ in range(2):
         if deadline is not None and time.monotonic()+10>=deadline:
@@ -29,9 +30,7 @@ def catch_up(trade, client, now_ms, agg_loader=None, deadline=None):
         if start>last or trade["status"] not in ACTIVE:
             break
         end=min(last,start+999*MINUTE)
-        bars=client.get("/fapi/v1/klines",symbol=trade["symbol"],interval="1m",
-                        startTime=start,endTime=end+MINUTE-1,limit=1000)
-        bars,gap=closed_tracking_prefix(bars,start,end)
+        bars,gap=history.get(trade["symbol"],start,end)
         if bars:
             trade=advance_trade(trade,bars,agg_loader=agg_loader)
         p=trade.setdefault("journal_json",{})
@@ -821,6 +820,7 @@ class Journal:
         self.conn.commit()
         deadline=time.monotonic()+budget_seconds
         agg_loader=bounded_agg_loader(client,deadline)
+        history=TrackingHistory(client)
         for cohort,setup,t in rows:
             if time.monotonic()+10>=deadline:
                 break
@@ -828,7 +828,7 @@ class Journal:
                 self.conn.execute("UPDATE scalp_shadow_outcomes SET tracking_attempt_ms=%s WHERE cohort=%s AND setup_id=%s",
                                   (now_ms,cohort,setup))
                 self.conn.commit()
-                t=catch_up(t,client,now_ms,agg_loader=agg_loader,deadline=deadline)
+                t=catch_up(t,client,now_ms,agg_loader=agg_loader,deadline=deadline,history=history)
                 # Price progress must survive a funding endpoint failure.
                 self.conn.execute("UPDATE scalp_shadow_outcomes SET trade=%s::jsonb,status=%s WHERE cohort=%s AND setup_id=%s",
                                   (json.dumps(t),t["status"],cohort,setup))
@@ -844,6 +844,7 @@ class Journal:
             except Exception as exc:
                 self.conn.rollback()
                 log.warning("shadow_track_failed cohort=%s kind=%s",cohort,type(exc).__name__)
+        log.info("shadow_tracking_cycle selected=%d history_cache_hits=%d",len(rows),history.hits)
 
     def settle_primary(self,client,now_ms,budget_seconds=20):
         if self.conn is None:
