@@ -53,12 +53,15 @@ class Config:
     daily_summary_hour: int = 8
     primary_notifications_paused: bool = False
     standard_pro_shadow: bool = True
+    standard_pro_v2_shadow: bool = True
     pro_telegram_enabled: bool = False
+    pro_telegram_cohort: str = "standard-pro-v2"
     pro_max_cost_r: float = 0.25
     pro_max_hold_minutes: int = 90
     pro_max_spread_bps: float = 5.0
     pro_min_quote_volume_usdt: float = 25_000_000.0
     pro_correlation_threshold: float = 0.75
+    pro_stop_cooldown_minutes: int = 75
     scan_workers: int = 8
 
     def validate(self):
@@ -77,6 +80,10 @@ class Config:
             raise ValueError("SCAN_WORKERS must be between 1 and 16")
         if not 0 < self.pro_max_cost_r <= .5 or not 30 <= self.pro_max_hold_minutes <= 1440:
             raise ValueError("Invalid pro shadow limits")
+        if self.pro_telegram_cohort not in ("standard-pro-v2", "standard-pro-v1", "both", "none"):
+            raise ValueError("PRO_TELEGRAM_COHORT must be standard-pro-v2, standard-pro-v1, both or none")
+        if not 0 <= self.pro_stop_cooldown_minutes <= 720:
+            raise ValueError("PRO_STOP_COOLDOWN_MINUTES must be 0 to 720")
         if self.pro_max_spread_bps <= 0 or self.pro_min_quote_volume_usdt <= 0 or not .5 <= self.pro_correlation_threshold <= 1:
             raise ValueError("Invalid pro shadow filters")
         if not .25 <= self.risk_per_trade_pct <= .5:
@@ -145,12 +152,15 @@ class Config:
             daily_summary_hour=int(os.getenv("DAILY_SUMMARY_HOUR", 8)),
             primary_notifications_paused=bool_env("PRIMARY_NOTIFICATIONS_PAUSED", False),
             standard_pro_shadow=bool_env("STANDARD_PRO_SHADOW", True),
+            standard_pro_v2_shadow=bool_env("STANDARD_PRO_V2_SHADOW", True),
             pro_telegram_enabled=bool_env("PRO_TELEGRAM_ENABLED", False),
+            pro_telegram_cohort=os.getenv("PRO_TELEGRAM_COHORT", "standard-pro-v2").strip(),
             pro_max_cost_r=float(os.getenv("PRO_MAX_COST_R", .25)),
             pro_max_hold_minutes=int(os.getenv("PRO_MAX_HOLD_MINUTES", 90)),
             pro_max_spread_bps=float(os.getenv("PRO_MAX_SPREAD_BPS", 5.0)),
             pro_min_quote_volume_usdt=float(os.getenv("PRO_MIN_QUOTE_VOLUME_USDT", 25_000_000)),
             pro_correlation_threshold=float(os.getenv("PRO_CORRELATION_THRESHOLD", .75)),
+            pro_stop_cooldown_minutes=int(os.getenv("PRO_STOP_COOLDOWN_MINUTES", 75)),
             scan_workers=int(os.getenv("SCAN_WORKERS", 8)),
         )
 

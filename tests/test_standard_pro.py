@@ -293,7 +293,7 @@ class StandardProShadowTests(unittest.TestCase):
                 "filled": 7, "mean_net_r_low": 0.215, "profit_factor_low": 1.64,
             }],
         })
-        self.assertIn("Yeni shadow (standard-pro-v1): 8 fikir, 6 sonuç", digest)
+        self.assertIn("Shadow (standard-pro-v1): 8 fikir, 6 sonuç", digest)
 
     def test_daily_vwap_and_mitigated_liquidity_rules(self):
         cfg = _pro_cfg()

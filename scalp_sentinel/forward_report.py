@@ -88,6 +88,44 @@ def read_score_study(conn,now_ms,threshold=60):
     return add_review_readiness(score_comparison(trades,threshold),now_ms)
 
 
+def _median(values):
+    if not values:
+        return None
+    s = sorted(values)
+    n = len(s)
+    return (s[(n - 1) // 2] + s[n // 2]) / 2
+
+
+def pro_cohort_diagnostics(trades, cohort):
+    """Break down a pro shadow cohort by setup, side, session and median MFE/MAE."""
+    selected = [t for t in trades if t.get('cohort') == cohort or t.get('strategy_version') == cohort]
+    if not selected:
+        return {}
+    def _group(fn):
+        buckets = defaultdict(list)
+        for t in selected:
+            buckets[fn(t)].append(t)
+        out = {}
+        for key, group in sorted(buckets.items()):
+            norm = [dict(t, strategy_version='ALL', symbol='ALL', side='ALL',
+                         journal_json=dict(t.get('journal_json') or {}, regime='ALL')) for t in group]
+            summary = summarize(norm)[0]
+            mfes = [t['journal_json']['mfe_r'] for t in group if (t.get('journal_json') or {}).get('mfe_r') is not None]
+            maes = [t['journal_json']['mae_r'] for t in group if (t.get('journal_json') or {}).get('mae_r') is not None]
+            summary['median_mfe_r'] = round(_median(mfes), 3) if mfes else None
+            summary['median_mae_r'] = round(_median(maes), 3) if maes else None
+            out[key] = summary
+        return out
+    return {
+        'cohort': cohort,
+        'total': _group(lambda _t: 'ALL').get('ALL', {}),
+        'by_setup': _group(lambda t: (t.get('journal_json') or {}).get('pro_setup', 'unknown')),
+        'by_side': _group(lambda t: t.get('side', 'unknown')),
+        'by_session': _group(lambda t: (t.get('journal_json') or {}).get('session', 'unknown')),
+        'by_tier': _group(lambda t: (t.get('journal_json') or {}).get('liquidity_tier', 'trend')),
+    }
+
+
 def read_window(conn,start,end,threshold=60):
     rows=conn.execute('SELECT '+','.join(COLUMNS)+''' FROM scalp_signal_outcomes
         WHERE sent_at_ms >= %s AND sent_at_ms < %s
@@ -102,6 +140,8 @@ def read_window(conn,start,end,threshold=60):
     paired=[t for t in shadows if t not in low]
     report['score_comparison']=score_comparison(trades+low,threshold)
     report['paired_shadows']=summarize([dict(t,symbol='ALL',side='ALL',journal_json=dict(t.get('journal_json') or {},regime='ALL')) for t in paired])
+    report['pro_v1_diagnostics']=pro_cohort_diagnostics(paired,'standard-pro-v1')
+    report['pro_v2_diagnostics']=pro_cohort_diagnostics(paired,'standard-pro-v2')
     return report
 
 
@@ -130,9 +170,18 @@ def format_digest(day, report):
         lines.append(f"İlk karşılaştırma için 7 gün ve 100 tamamlanmış {comparison['threshold']:g}+ işlem: "+
                      ('hazır (kârlılık kanıtı değildir).' if comparison['review_ready'] else 'henüz tamamlanmadı.'))
     for shadow in report.get('paired_shadows') or []:
-        if shadow.get('version')=='standard-pro-v1':
-            lines.append(f"Yeni shadow (standard-pro-v1): {shadow['signals']} fikir, {shadow['resolved']} sonuç; "
-                         f"giriş {shadow['filled']}/{shadow['signals']}, net R {fmt(shadow.get('mean_net_r_low'))}, PF {fmt(shadow.get('profit_factor_low'))}")
+        ver = shadow.get('version')
+        if ver in ('standard-pro-v1', 'standard-pro-v2'):
+            diag_key = 'pro_v2_diagnostics' if ver == 'standard-pro-v2' else 'pro_v1_diagnostics'
+            diag = report.get(diag_key) or {}
+            tot = diag.get('total') or {}
+            mfe_mae = ''
+            if tot.get('median_mfe_r') is not None or tot.get('median_mae_r') is not None:
+                mfe_mae = f" | MFE/MAE {fmt(tot.get('median_mfe_r'))}/{fmt(tot.get('median_mae_r'))}R"
+            lines.append(f"Shadow ({ver}): {shadow['signals']} fikir, {shadow['resolved']} sonuç; "
+                         f"giriş {shadow['filled']}/{shadow['signals']}, net R {fmt(shadow.get('mean_net_r_low'))}, PF {fmt(shadow.get('profit_factor_low'))}{mfe_mae}")
+            for setup_name, sres in (diag.get('by_setup') or {}).items():
+                lines.append(f"  · {setup_name}: {sres['signals']} fikir, {sres['resolved']} sonuç, net R {fmt(sres.get('mean_net_r_low'))}, MFE/MAE {fmt(sres.get('median_mfe_r'))}/{fmt(sres.get('median_mae_r'))}R")
     lines.append('Sanal eşit risk hesabı; gerçek hesap getirisi değildir. Açık/eksik sonuç başarı sayılmaz.')
     return '\n'.join(lines)[:3900]
 
@@ -144,8 +193,12 @@ def maintain_reports(runner, now_ms):
     if runner.last_report != now_ms//3600000:
         report=read_window(conn,now_ms-86400000,now_ms,runner.cfg.standard_min_score)
         # Separate bounded log lines remain readable in hosted logs.
-        log.info('standard_forward_24h %s',json.dumps({k:v for k,v in report.items() if k!='paired_shadows'},ensure_ascii=False))
+        log.info('standard_forward_24h %s',json.dumps({k:v for k,v in report.items() if k not in ('paired_shadows','pro_v1_diagnostics','pro_v2_diagnostics')},ensure_ascii=False))
         log.info('standard_paired_shadows %s',json.dumps(report['paired_shadows'],ensure_ascii=False))
+        if report.get('pro_v2_diagnostics'):
+            log.info('standard_pro_v2_diagnostics %s',json.dumps(report['pro_v2_diagnostics'],ensure_ascii=False))
+        if report.get('pro_v1_diagnostics'):
+            log.info('standard_pro_v1_diagnostics %s',json.dumps(report['pro_v1_diagnostics'],ensure_ascii=False))
         log.info('standard_score_study %s',json.dumps(read_score_study(conn,now_ms,runner.cfg.standard_min_score),ensure_ascii=False))
         runner.last_report=now_ms//3600000
     local=datetime.fromtimestamp(now_ms/1000,tz=ZoneInfo(runner.cfg.timezone))

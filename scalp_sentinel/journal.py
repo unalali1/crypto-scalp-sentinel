@@ -363,6 +363,25 @@ class Journal:
             times=[rows[0]] if rows[0] is not None else []
         return not times or now_ms-max(times)>=minutes*MINUTE
 
+    def stop_cooldown_ok(self, cohort, symbol, side, minutes, now_ms):
+        """Block immediate re-entry after a STOPPED outcome on the same symbol and side."""
+        if minutes <= 0:
+            return True
+        cutoff = now_ms - minutes * MINUTE
+        if self.conn is None:
+            return not any(
+                t.get("cohort") == cohort and t["symbol"] == symbol and t["side"] == side
+                and t["status"] == "STOPPED" and (t.get("finished_at_ms") or 0) > cutoff
+                for t in self.memory_trades
+            )
+        row = self.conn.execute("""SELECT 1 FROM scalp_shadow_outcomes
+            WHERE cohort=%s AND status='STOPPED'
+              AND trade->>'symbol'=%s AND trade->>'side'=%s
+              AND COALESCE((trade->>'finished_at_ms')::bigint, sent_at_ms) > %s
+            LIMIT 1""", (cohort, symbol, side, cutoff)).fetchone()
+        self.conn.commit()
+        return row is None
+
     def recent_count(self, cohort, now_ms):
         if self.conn is None:
             return sum(t.get("cohort")==cohort and t["sent_at_ms"]>now_ms-15*MINUTE for t in self.memory_trades)

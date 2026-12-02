@@ -14,7 +14,7 @@ def outcome_bounds(trade, close):
     partial = fraction * r1
     mark = side * (close - entry) / risk
     exit_r=side*(p.get("exit_price",stop)-entry)/risk
-    remainder_r=side*(p.get("exit_price",entry)-entry)/risk
+    remainder_r=side*(p.get("exit_price",p.get("be_stop_price",entry))-entry)/risk
     states = {
         "STOPPED": (exit_r, exit_r), "TP2_HIT": (full, full),
         "TP1_THEN_BREAKEVEN": (partial+(1-fraction)*remainder_r,) * 2,
