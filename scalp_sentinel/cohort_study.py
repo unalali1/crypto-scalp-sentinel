@@ -244,3 +244,81 @@ def paired_report(trades,plan,left,right,asof_ms):
                 paired_lower_bounds={str(k):calendar_block_lower(deltas,alpha,plan["draws"],plan["seed"],k)
                                      if len(deltas)>=150 and complete else None for k in (1,3,7)},
                 paired_daily=[dict(day_ms=k*DAY_MS,**v) for k,v in sorted(daily.items())])
+
+
+def matched_null_report(trades,plan,arm,asof_ms,control_export):
+    """Evaluate offline independently generated directional control outcomes.
+
+    Each registered opportunity must have BOTH direction counterfactuals,
+    simulated by the same frozen selection/execution policy. This function
+    checks matching and arithmetic, not authenticity of external evidence.
+    One random coin per UTC-day cluster preserves intraday dependence.
+    """
+    validate_plan(plan)
+    result=dict(verified_match=False,random_p=None,inverted_mean_r=None,
+                passed=False,reason=None)
+    def reject(reason):
+        result["reason"]=reason
+        return result
+    if not isinstance(control_export,dict):
+        return reject("missing_control_export")
+    if (control_export.get("study_id")!=plan["study_id"]
+            or control_export.get("commit")!=plan["commit"]
+            or control_export.get("arm")!=arm
+            or control_export.get("method")!="matched-direction-replay-v1"
+            or control_export.get("selection_execution_versions")!=plan["arms"][arm]
+            or control_export.get("untouched_window") is not True):
+        return reject("control_provenance_mismatch")
+    candidates,issues,_,_=mature_rows(trades,plan,arm,asof_ms)
+    if issues or len(candidates)<150:
+        return reject("candidate_sample_incomplete")
+    controls={}
+    for row in control_export.get("rows",[]):
+        key=row.get("key")
+        if not isinstance(key,str) or key in controls:
+            return reject("duplicate_or_missing_control_key")
+        controls[key]=row
+    if set(candidates)!=set(controls):
+        return reject("control_opportunity_coverage_mismatch")
+    by_day=defaultdict(lambda:[0.0,0.0])
+    inverted=observed=0.0
+    for key,candidate in candidates.items():
+        control=controls[key]
+        if any(control.get(k)!=candidate[k] for k in ("symbol","regime","sent_at_ms")):
+            return reject("control_context_mismatch")
+        values={}
+        for side in ("LONG","SHORT"):
+            outcome=control.get(side)
+            if not isinstance(outcome,dict) or outcome.get("costs_complete") is not True:
+                return reject("unresolved_control_outcome")
+            if outcome.get("status") in DECIDED_ZERO:
+                values[side]=0.0
+            elif outcome.get("status") in ACTIVE or outcome.get("status")=="DATA_GAP":
+                return reject("unresolved_control_outcome")
+            else:
+                value=_number(outcome.get("net_r_low"))
+                if value is None:
+                    return reject("unresolved_control_outcome")
+                values[side]=value
+        if abs(values[candidate["side"]]-candidate["value"])>1e-8:
+            return reject("candidate_replay_mismatch")
+        opposite="SHORT" if candidate["side"]=="LONG" else "LONG"
+        observed+=candidate["value"]
+        inverted+=values[opposite]
+        day=by_day[candidate["sent_at_ms"]//DAY_MS]
+        day[0]+=values["LONG"]
+        day[1]+=values["SHORT"]
+    if len(by_day)<56:
+        return reject("insufficient_independent_day_clusters")
+    rng=Random(plan["seed"])
+    blocks=list(by_day.values())
+    exceed=sum(sum(x[rng.randrange(2)] for x in blocks)>=observed-1e-12
+               for _ in range(plan["draws"]))
+    n=len(candidates)
+    p=(exceed+1)/(plan["draws"]+1)
+    alpha=.05/len(plan["attempted_hypotheses"])
+    result.update(verified_match=True,random_p=p,inverted_mean_r=inverted/n,
+                  observed_mean_r=observed/n,clusters=len(by_day),
+                  passed=p<alpha and observed>inverted,
+                  reason=None if p<alpha and observed>inverted else "matched_null_not_passed")
+    return result
