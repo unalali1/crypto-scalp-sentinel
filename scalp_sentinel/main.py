@@ -608,7 +608,8 @@ class Runner:
             try:
                 signals,prefilter=assess_pro_v2(sym,snap,tick,btc,self.cfg,
                                                 premium_info=premium_map.get(sym),
-                                                confluence_zones=zones)
+                                                confluence_zones=zones,
+                                                context_decision_ms=self.decision_now())
             except Exception as exc:
                 reasons['pro2_eval_error']=reasons.get('pro2_eval_error',0)+1
                 log.warning('pro_v2_eval_failed symbol=%s kind=%s',sym,type(exc).__name__)
