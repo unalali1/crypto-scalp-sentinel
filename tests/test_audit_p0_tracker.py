@@ -1,6 +1,7 @@
 """Audit regressions. Synthetic closed candles; no live services."""
 import unittest
-from scalp_sentinel.tracker import MINUTE, advance_trade
+from scalp_sentinel.tracker import MINUTE, advance_trade, limit_fillable
+from scalp_sentinel.execution import cost_break_even
 
 
 def trade(side="LONG", status="OPEN"):
@@ -23,6 +24,21 @@ def bar(i, o, h, l, c):
 
 
 class AuditTrackerTests(unittest.TestCase):
+    def test_exact_penetration_both_directions(self):
+        p = {"fill_penetration": .01}
+        self.assertTrue(limit_fillable(99.99, 100.2, 100, False, p))
+        self.assertFalse(limit_fillable(100, 100.2, 100, False, p))
+        self.assertTrue(limit_fillable(99.8, 100.01, 100, True, p))
+        self.assertFalse(limit_fillable(99.8, 100, 100, True, p))
+
+    def test_cost_break_even_rounds_conservatively(self):
+        for sign in (1, -1):
+            with self.subTest(sign=sign):
+                b = cost_break_even(100, sign, 5, 3, "0.01")
+                net = lambda price: sign*(price-100) - 100*.0005 - price*.0008
+                self.assertGreaterEqual(net(b), -1e-10)
+                self.assertLess(net(b-sign*.01), 0)
+
     def test_tp1_ambiguous_gap_lower_bound(self):
         t = trade()
         bars = [bar(1,100.5,101.2,100.05,101.1),
