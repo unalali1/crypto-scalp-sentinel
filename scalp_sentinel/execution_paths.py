@@ -33,7 +33,7 @@ def _excursion(p, x, entry):
 
 
 def _event(p, x, ts, entry, stop, tp1, tp2, be, penetrate, sign,
-           deadline, hold, invalidate, opening=False):
+           deadline, hold, invalidate, opening=False, observed=False):
     """x and all levels are direction-normalized; exits store actual prices."""
     if p.phase not in ACTIVE_PHASES:
         return p
@@ -52,7 +52,7 @@ def _event(p, x, ts, entry, stop, tp1, tp2, be, penetrate, sign,
     if p.phase == "OPEN":
         if x <= stop:
             return replace(p, phase="STOPPED", exit_time=ts,
-                           exit_price=sign*(x if opening else stop))
+                           exit_price=sign*(x if opening or observed else stop))
         if x >= tp1:
             p = replace(p, phase="TP1_HIT", tp1=ts)
     if p.phase == "TP1_HIT":
@@ -60,7 +60,7 @@ def _event(p, x, ts, entry, stop, tp1, tp2, be, penetrate, sign,
             return replace(p, phase="TP2_HIT", exit_time=ts, exit_price=sign*tp2)
         if x <= be:
             return replace(p, phase="TP1_THEN_BREAKEVEN", exit_time=ts,
-                           exit_price=sign*(x if opening else be))
+                           exit_price=sign*(x if opening or observed else be))
     return p
 
 
@@ -114,6 +114,67 @@ def _bar_paths(p, candle, trade, policy):
     return results
 
 
+def verified_aggregate_prices(candle, rows):
+    """Accept only a complete, unambiguously ordered public trade minute.
+
+    Kline count and volume must agree with the aggregate raw-ID spans.
+    OHLC alone cannot establish completeness. Reject tied timestamps at
+    different prices, gaps, non-contiguous raw IDs or truncated responses.
+    """
+    try:
+        if len(candle)<9 or not isinstance(rows,list) or not 0<len(rows)<1000:
+            return None
+        start=int(candle[0])
+        end=start+MINUTE
+        volume=Decimal(0)
+        count=0
+        prices=[]
+        previous=None
+        for row in rows:
+            a,first,last,ts=(int(row[k]) for k in ("a","f","l","T"))
+            price=Decimal(str(row["p"]))
+            qty=Decimal(str(row["q"]))
+            if not (start<=ts<end and first<=last and price.is_finite()
+                    and qty.is_finite() and price>0 and qty>0):
+                return None
+            if previous is not None:
+                pa,pl,pt,pp=previous
+                if a!=pa+1 or first!=pl+1 or ts<pt or (ts==pt and price!=pp):
+                    return None
+            previous=(a,last,ts,price)
+            prices.append(price)
+            count+=last-first+1
+            volume+=qty
+        o,h,l,c=map(lambda x:Decimal(str(x)),candle[1:5])
+        if (count!=int(candle[8]) or volume!=Decimal(str(candle[5]))
+                or (prices[0],max(prices),min(prices),prices[-1])!=(o,h,l,c)):
+            return None
+        return [float(x) for x in prices]
+    except (KeyError,TypeError,ValueError,ArithmeticError,OverflowError):
+        return None
+
+
+def _observed_path(path, candle, trade, policy, prices):
+    """Replay verified prints; funding times remain conservative minute buckets."""
+    ts=int(candle[0])
+    sign=-1 if trade["side"]=="SHORT" else 1
+    entry,stop,tp1,tp2=(sign*trade[k] for k in
+                       ("entry_price","stop_price","tp1_price","tp2_price"))
+    be=sign*policy.get("be_stop_price",trade["entry_price"])
+    penetrate=float(Decimal(str(entry))-Decimal(str(policy.get("fill_penetration",0))))
+    deadline=min(trade["sent_at_ms"]+policy.get("entry_window_ms",3600000),
+                 policy.get("expires_at_ms",trade["sent_at_ms"]+policy.get("entry_window_ms",3600000)))
+    if path.phase=="AWAITING_ENTRY" and ts<trade["sent_at_ms"]+policy.get("fill_delay_ms",0):
+        return replace(path,phase="NO_ENTRY",exit_time=ts) if ts+MINUTE>deadline else path
+    for i,price in enumerate(prices):
+        path=_event(path,sign*price,ts,entry,stop,tp1,tp2,be,penetrate,sign,
+                    deadline,policy.get("max_hold_ms",86400000),
+                    policy.get("invalidate_target_before_entry",False),opening=i==0,observed=True)
+        if path.phase not in ACTIVE_PHASES:
+            break
+    return path
+
+
 def path_economics(trade, path):
     p=trade["journal_json"]
     if path.filled is None:
@@ -128,7 +189,7 @@ def path_economics(trade, path):
     return gross,cost,gross-cost
 
 
-def advance_paths(trade,candles):
+def advance_paths(trade,candles,agg_loader=None):
     trade=dict(trade)
     p=trade["journal_json"]=dict(trade.get("journal_json") or {})
     if p.get("execution_version")!=VERSION or p.get("entry_mode")!="passive_limit":
@@ -147,7 +208,19 @@ def advance_paths(trade,candles):
         ts=int(bar[0])
         if ts!=trade["last_checked_ms"]+MINUTE:
             raise ValueError("noncontiguous 1m candles")
-        paths={q for path in paths for q in _bar_paths(path,bar,trade,p)}
+        candidates={q for path in paths for q in _bar_paths(path,bar,trade,p)}
+        # Spend a public request only when OHLC leaves multiple feasible paths.
+        if agg_loader is not None and len(candidates)>1 and any(x.phase in ACTIVE_PHASES for x in paths):
+            try:
+                prices=verified_aggregate_prices(bar,agg_loader(trade["symbol"],ts))
+            except Exception:
+                prices=None
+            if prices is not None:
+                candidates={_observed_path(x,bar,trade,p,prices) for x in paths}
+                p["agg_verified_minutes"]=p.get("agg_verified_minutes",0)+1
+            else:
+                p["agg_unresolved_minutes"]=p.get("agg_unresolved_minutes",0)+1
+        paths=candidates
         trade["last_checked_ms"]=ts
         if all(x.phase not in ACTIVE_PHASES for x in paths):
             break
