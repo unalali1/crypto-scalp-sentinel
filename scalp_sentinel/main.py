@@ -12,6 +12,7 @@ from .config import Config
 from .engine import evaluate, prefilter_rejections
 from .execution import prepare, final_pro_checks
 from .exchange_clock import ExchangeClock
+from .pro_experiments import sfp_direction_candidate, sfp_arms, vcp_arms
 from .journal import Journal, SCORE_LOW_COHORT
 from .notifier import TelegramRejected, format_pro_signal, format_signal, send_telegram
 from .research import candidate_v3, correlated, regime, v2_shadow_variants
@@ -539,7 +540,10 @@ class Runner:
                 rank_pro_v2(sig,self.cfg)
             self.journal.opportunity(cohort,sig.symbol,scan_ms,"execution","executable",sig,decision_ms,
                                      {"entry":sig.entry,"stop":sig.stop,"quote_source_ms":int(book['time'])})
-            ready.append(sig)
+            if cohort==PRO_V2_COHORT and getattr(self.cfg,"pro_paired_experiments_enabled",False):
+                self.journal.record_experiment_arms(sfp_arms(sig,decision_ms),decision_ms,scan_ms)
+            if not getattr(sig,"experiment_only",False):
+                ready.append(sig)
         notifications=[]
         for sig,block_reason in select_pro_candidates(ready,peers,self.snapshots,self.cfg.pro_correlation_threshold):
             if block_reason:
@@ -556,6 +560,8 @@ class Runner:
                 continue
             if getattr(self.cfg,'pro_path_shadow_enabled',False):
                 self.journal.add_path_shadow(cohort,sig,decision_ms)
+            if cohort==PRO_V2_COHORT and getattr(self.cfg,"pro_paired_experiments_enabled",False):
+                self.journal.record_experiment_arms(vcp_arms(sig,decision_ms,self.cfg),decision_ms,scan_ms)
             recorded+=1
             if notify:
                 notifications.append((cohort,sig))
@@ -654,9 +660,14 @@ class Runner:
                         reasons[name]=reasons.get(name,0)+1
                 self.journal.opportunity(PRO_V2_COHORT,sym,scan_ms,"assessment",
                     "eligible" if sig.eligible else "checks_failed",sig,self.decision_now())
-                if not sig.eligible:
+                research_only=(not sig.eligible and getattr(self.cfg,"pro_paired_experiments_enabled",False)
+                               and sfp_direction_candidate(sig))
+                if not sig.eligible and not research_only:
                     continue
-                eligible+=1
+                if research_only:
+                    sig.experiment_only=True
+                else:
+                    eligible+=1
                 stop_cd=getattr(self.cfg,'pro_stop_cooldown_minutes',75)
                 if not self.journal.stop_cooldown_ok(PRO_V2_COHORT,sym,sig.side,stop_cd,now_ms):
                     reasons['pro2_stop_cooldown']=reasons.get('pro2_stop_cooldown',0)+1
