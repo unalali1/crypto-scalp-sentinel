@@ -1,5 +1,6 @@
 """Read-only worker: discover every 5m, monitor candidates on closed 1m bars."""
 import copy
+from contextlib import nullcontext
 import json
 import logging
 import signal as system_signal
@@ -434,17 +435,28 @@ class Runner:
         # Collect both selectors before freezing the common executable quote.
         self.pro_final_zones={}
         pro_batches=[]
-        if pro_shadow_enabled:
-            pro_batches.append(self.run_pro_shadows(symbols,fresh_books,pro_peers,now_ms,collect_only=True))
-        if pro_v2_enabled:
-            pro_batches.append(self.run_pro_v2_shadows(symbols,fresh_books,pro_v2_peers,now_ms,collect_only=True))
+        selector_started=time.monotonic()
+        # Separate budget for post-collection context REST work. The original
+        # scan budget applies to collection; quote/DB/Telegram remain separate.
+        selector_deadline=selector_started+25
+        scope=getattr(self.client,"deadline_scope",lambda deadline:nullcontext())
+        with scope(selector_deadline):
+            if pro_shadow_enabled:
+                pro_batches.append(self.run_pro_shadows(symbols,fresh_books,pro_peers,now_ms,collect_only=True))
+            if pro_v2_enabled:
+                pro_batches.append(self.run_pro_v2_shadows(symbols,fresh_books,pro_v2_peers,now_ms,collect_only=True,
+                                                           context_deadline=selector_deadline))
+        selector_ms=int((time.monotonic()-selector_started)*1000)
+        final_started=time.monotonic()
         if pro_batches:
             self.finalize_pro_batches(pro_batches)
+        final_ms=int((time.monotonic()-final_started)*1000)
         delivered=self.deliver(ready,'primary',now_ms)
         self.full_bucket=bucket
         duration=int((time.monotonic()-started)*1000)
         metrics=dict(symbols=len(symbols),assessed=assessed,eligible=eligible,
             delivered=delivered,failed=len(failures),duration_ms=duration,reasons=reasons,
+            selector_ms=selector_ms,final_quote_record_notify_ms=final_ms,
             decisions=self.standard_decisions,
             ranking=[dict(symbol=s.symbol,side=s.side,strategy=s.strategy_version,
                           score=getattr(s,'quality_score',s.score),
@@ -465,7 +477,10 @@ class Runner:
         log.info('standard_scan_finished symbols=%d assessed=%d eligible=%d delivered=%d failed=%d duration_ms=%d reasons=%s',
                  len(symbols),assessed,eligible,delivered,len(failures),duration,json.dumps(reasons,sort_keys=True))
         if pro:
-            self.proximity_context_tick(symbols,now_ms)
+            context_started=time.monotonic()
+            with scope(context_started+15):
+                self.proximity_context_tick(symbols,now_ms)
+            log.info("proximity_context_duration_ms=%d",int((time.monotonic()-context_started)*1000))
         else:
             self.long_context_tick(symbols,now_ms)
         return delivered
@@ -621,7 +636,8 @@ class Runner:
             else:
                 self.journal.pro_notification_transition(cohort,sig,"sent",self.decision_now())
 
-    def run_pro_v2_shadows(self, symbols, fresh_books, pro_v2_peers, now_ms, collect_only=False):
+    def run_pro_v2_shadows(self, symbols, fresh_books, pro_v2_peers, now_ms, collect_only=False,
+                           context_deadline=None):
         """Evaluate and paper-record standard-pro-v2 in parallel with v1."""
         btc=self.snapshots.get('BTCUSDT')
         premium_map={}
@@ -635,6 +651,11 @@ class Runner:
         ready=[]
         scan_ms=now_ms//300000*300000
         for sym in symbols:
+            if context_deadline is not None and time.monotonic()>=context_deadline:
+                reasons["pro2_context_budget"]=reasons.get("pro2_context_budget",0)+1
+                self.journal.opportunity(PRO_V2_COHORT,sym,scan_ms,"prefilter","pro2_context_budget",
+                                         observed_ms=self.decision_now())
+                continue
             snap=self.snapshots.get(sym)
             if not snap or sym not in self.exchange:
                 self.journal.opportunity(PRO_V2_COHORT,sym,scan_ms,"prefilter","missing_snapshot",
