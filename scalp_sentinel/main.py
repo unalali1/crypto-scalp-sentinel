@@ -11,6 +11,7 @@ from .binance_client import BinanceClient, BinanceError, DataPending
 from .config import Config
 from .engine import evaluate, prefilter_rejections
 from .execution import prepare
+from .exchange_clock import ExchangeClock
 from .journal import Journal, SCORE_LOW_COHORT
 from .notifier import format_pro_signal, format_signal, send_telegram
 from .research import candidate_v3, correlated, regime, v2_shadow_variants
@@ -46,6 +47,7 @@ class Runner:
         self.full_bucket=None
         self.exchange={}
         self.clock_offset=0
+        self.exchange_clock=None
         self.last_prune=None
         self.last_report=None
 
@@ -60,7 +62,7 @@ class Runner:
             now_ms=int(time.time()*1000)
         if cfg.primary_strategy=='standard':
             sent = self.standard_tick(now_ms)
-            self.standard_maintenance(int(time.time()*1000))
+            self.standard_maintenance(self.decision_now())
             log.info('standard_cycle_duration_ms=%d',int((time.monotonic()-tick_started)*1000))
             return sent
         full=now_ms//300000 != self.full_bucket
@@ -296,18 +298,33 @@ class Runner:
                 log.info('performance_report %s',json.dumps(read_report(self.journal.conn),ensure_ascii=False))
         return sent
 
+    def decision_now(self):
+        return self.exchange_clock.now() if self.exchange_clock is not None else int(time.time()*1000)
+
+    def prepare_at_exchange_time(self, signal, book, decision_ms):
+        if self.exchange_clock is not None and book.get("time") is not None:
+            try:
+                fresh=self.exchange_clock.quote_fresh(int(book["time"]))
+            except (TypeError,ValueError,OverflowError):
+                return "missing_or_invalid_book"
+            if not fresh:
+                return "stale_quote"
+        return prepare(signal,book,decision_ms,self.cfg)
+
     def standard_tick(self, now_ms):
         """Bounded collection, global ranking, then a fresh quote before send."""
+        started=time.monotonic()
+        self.exchange_clock=ExchangeClock.measure(self.client)
+        self.clock_offset=self.exchange_clock.offset_ms
+        if abs(self.clock_offset)>30000:
+            raise RuntimeError('exchange_clock_skew')
+        now_ms=self.decision_now()
         bucket=now_ms//300000
         if bucket==self.full_bucket or now_ms%300000>90000:
             self.full_bucket=bucket
             return 0
-        started=time.monotonic()
         pro=enhanced(self.cfg)
         self.exchange=self.client.symbol_info()
-        remote=int(self.client.get('/fapi/v1/time')['serverTime'])
-        if abs(remote-int(time.time()*1000))>30000:
-            raise RuntimeError('exchange_clock_skew')
         symbols=[s for s in self.cfg.symbols if s in self.exchange
                  and self.exchange[s].get('contractType')=='PERPETUAL']
         if not symbols:
@@ -353,8 +370,8 @@ class Runner:
                         if signal.eligible:
                             eligible+=1
                             signal.research=dict(getattr(signal,'research',{}),
-                                snapshot_completed_ms=int(time.time()*1000),
-                                evaluation_completed_ms=int(time.time()*1000))
+                                snapshot_completed_ms=self.decision_now(),
+                                evaluation_completed_ms=self.decision_now())
                             candidates.append(signal)
                 except Exception as exc:
                     failures.append(sym)
@@ -390,7 +407,7 @@ class Runner:
         for signal in candidates:
             if pro:
                 book=fresh_books.get(signal.symbol,{})
-                reason=prepare(signal,book,int(time.time()*1000),self.cfg)
+                reason=self.prepare_at_exchange_time(signal,book,self.decision_now())
                 if not reason:
                     self.snapshots[signal.symbol]['book']=book
                 if reason:
@@ -461,8 +478,8 @@ class Runner:
                     continue
                 eligible+=1
                 book=fresh_books.get(sym) or snap.get('book',{})
-                decision_ms=int(time.time()*1000)
-                reason=prepare(sig,book,decision_ms,self.cfg)
+                decision_ms=self.decision_now()
+                reason=self.prepare_at_exchange_time(sig,book,decision_ms)
                 if reason:
                     reasons[reason]=reasons.get(reason,0)+1
                     continue
@@ -473,7 +490,7 @@ class Runner:
             if block_reason:
                 reasons[block_reason]=reasons.get(block_reason,0)+1
                 continue
-            decision_ms=int(time.time()*1000)
+            decision_ms=self.decision_now()
             if not self.journal.claim(PRO_COHORT,sig,decision_ms):
                 reasons['pro_setup_already_used']=reasons.get('pro_setup_already_used',0)+1
                 continue
@@ -549,8 +566,8 @@ class Runner:
                     reasons['pro2_stop_cooldown']=reasons.get('pro2_stop_cooldown',0)+1
                     continue
                 book=fresh_books.get(sym) or snap.get('book',{})
-                decision_ms=int(time.time()*1000)
-                reason=prepare(sig,book,decision_ms,self.cfg)
+                decision_ms=self.decision_now()
+                reason=self.prepare_at_exchange_time(sig,book,decision_ms)
                 if reason:
                     reasons[reason]=reasons.get(reason,0)+1
                     continue
@@ -562,7 +579,7 @@ class Runner:
             if block_reason:
                 reasons[block_reason]=reasons.get(block_reason,0)+1
                 continue
-            decision_ms=int(time.time()*1000)
+            decision_ms=self.decision_now()
             if not self.journal.claim(PRO_V2_COHORT,sig,decision_ms):
                 reasons['pro2_setup_already_used']=reasons.get('pro2_setup_already_used',0)+1
                 continue
@@ -775,7 +792,7 @@ class Runner:
                 self.standard_decision(s,stamp,reason)
             else:
                 self.journal.decision(s,cohort,stamp,reason)
-        delivery_started_ms=int(time.time()*1000)
+        delivery_started_ms=self.decision_now()
         if cohort=='primary' and getattr(cfg,'primary_notifications_paused',False):
             for candidate in signals:
                 record_decision(candidate,delivery_started_ms,'primary_paused')
@@ -819,8 +836,8 @@ class Runner:
             quote_started=time.monotonic()
             book=self.client.get('/fapi/v1/ticker/bookTicker',symbol=s.symbol)
             quote_fetch_ms=int((time.monotonic()-quote_started)*1000)
-            decision=int(time.time()*1000)
-            reason=prepare(s,book,decision,cfg)
+            decision=self.decision_now()
+            reason=self.prepare_at_exchange_time(s,book,decision)
             log.info("delivery_latency cohort=%s symbol=%s side=%s candle_age_ms=%d result=%s",
                      cohort,s.symbol,s.side,decision-(s.snapshot_ts+getattr(s,'timeframe_ms',60000)),reason or "ready")
             if cohort=='primary':
@@ -861,7 +878,7 @@ class Runner:
             if cohort=='primary' and not cfg.dry_run:
                 try:
                     send_telegram(cfg.telegram_token,cfg.telegram_chat_id,format_signal(s,cfg.timezone))
-                    paired_stamp=int(time.time()*1000)
+                    paired_stamp=self.decision_now()
                     self.storage.mark_sent(s.symbol,s.side,signal=s,sent_at_ms=paired_stamp)
                     self.journal.delivery(cohort,s,'sent')
                 except Exception:
