@@ -63,8 +63,8 @@ def _event(p, x, ts, entry, stop, tp1, tp2, be, penetrate, sign,
         if x >= tp2:
             return replace(p, phase="TP2_HIT", exit_time=ts, exit_price=sign*tp2)
         if x <= be:
-            return replace(p, phase="TP1_THEN_BREAKEVEN", exit_time=ts,
-                           exit_price=sign*(x if opening or observed else be))
+            return replace(p, phase="TP1_THEN_STOP" if be==stop else "TP1_THEN_BREAKEVEN",
+                           exit_time=ts,exit_price=sign*(x if opening or observed else be))
     return p
 
 
@@ -326,7 +326,7 @@ def advance_paths(trade,candles,agg_loader=None):
         trade["status"]="AMBIGUOUS_EXIT"
     trade["finished_at_ms"]=max(x.exit_time for x in paths if x.exit_time is not None)
     trade["tp2_at_ms"]=min(x.exit_time for x in paths) if phases=={"TP2_HIT"} else None
-    trade["stop_at_ms"]=min(x.exit_time for x in paths) if phases in ({"STOPPED"},{"TP1_THEN_BREAKEVEN"}) else None
+    trade["stop_at_ms"]=min(x.exit_time for x in paths) if phases in ({"STOPPED"},{"TP1_THEN_BREAKEVEN"},{"TP1_THEN_STOP"}) else None
     vals=[path_economics(trade,x) for x in paths]
     p.update(gross_r_low=min(x[0] for x in vals),gross_r_high=max(x[0] for x in vals),
              execution_cost_r=min(x[1] for x in vals),execution_cost_r_high=max(x[1] for x in vals),
