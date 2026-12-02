@@ -126,6 +126,45 @@ def pro_cohort_diagnostics(trades, cohort):
     }
 
 
+def experiment_diagnostics(trades):
+    """Descriptive results only; pool tags overlap and are not independent arms."""
+    groups=defaultdict(list)
+    for t in trades:
+        p=t.get("journal_json") or {}
+        if p.get("experiment_version")!="pro-paired-v1":
+            continue
+        arm=t.get("cohort",t.get("strategy_version"))
+        groups[(arm,"ALL")].append(t)
+        if p.get("experiment_family")=="sfp-direction-veto":
+            tags=set(p.get("swept_pools") or [])
+            if p.get("local_5m_swept"):
+                tags.add("local_5m")
+            for tag in tags or {"unknown"}:
+                groups[(arm,tag)].append(t)
+    out=[]
+    for (arm,tag),rows in sorted(groups.items()):
+        valid=[t for t in rows if t["status"] in ("NO_ENTRY","INVALIDATED")
+               or (t["status"] not in ACTIVE and t["status"]!="DATA_GAP"
+                   and (t.get("journal_json") or {}).get("costs_complete") is True
+                   and (t.get("journal_json") or {}).get("net_r_low") is not None)]
+        values=[0.0 if t["status"] in ("NO_ENTRY","INVALIDATED") else t["journal_json"]["net_r_low"]
+                for t in valid]
+        markouts={str(n):[t["journal_json"]["markout_r"][str(n)] for t in rows
+                           if t.get("journal_json",{}).get("markout_state")=="complete"]
+                  for n in (1,5,15)}
+        delays=[t["journal_json"]["realized_proxy_delay_ms"] for t in rows
+                if t.get("journal_json",{}).get("realized_proxy_delay_ms") is not None]
+        out.append(dict(arm=arm,pool=tag,ideas=len(rows),resolved=len(valid),
+            no_entry=sum(t["status"] in ("NO_ENTRY","INVALIDATED") for t in rows),
+            unresolved=len(rows)-len(valid),
+            complete_case_mean_low_r=sum(values)/len(values) if values else None,
+            mean_proxy_delay_ms=sum(delays)/len(delays) if delays else None,
+            markout_counts={k:len(v) for k,v in markouts.items()},
+            mean_markout_r={k:sum(v)/len(v) if v else None for k,v in markouts.items()},
+            note="Descriptive only; pool tags overlap; market minute-open proxy is not observed executable quote."))
+    return out
+
+
 def read_window(conn,start,end,threshold=60):
     rows=conn.execute('SELECT '+','.join(COLUMNS)+''' FROM scalp_signal_outcomes
         WHERE sent_at_ms >= %s AND sent_at_ms < %s
@@ -142,6 +181,7 @@ def read_window(conn,start,end,threshold=60):
     report['paired_shadows']=summarize([dict(t,symbol='ALL',side='ALL',journal_json=dict(t.get('journal_json') or {},regime='ALL')) for t in paired])
     report['pro_v1_diagnostics']=pro_cohort_diagnostics(paired,'standard-pro-v1')
     report['pro_v2_diagnostics']=pro_cohort_diagnostics(paired,'standard-pro-v2')
+    report['pro_paired_experiments']=experiment_diagnostics(paired)
     return report
 
 
