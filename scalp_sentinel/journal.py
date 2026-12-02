@@ -590,6 +590,50 @@ class Journal:
             self.conn.rollback()
             raise
 
+    def record_experiment_arms(self, arms, now_ms, scan_ms):
+        """Atomically register all matched arms or none; never notify."""
+        pending=[]
+        for cohort,sig in arms:
+            t=paper_trade(sig,now_ms)
+            t.update(cohort=cohort,strategy_version=cohort)
+            if sig.journal.get("policy_no_entry"):
+                t.update(status="INVALIDATED",finished_at_ms=now_ms)
+                t["journal_json"].update(costs_complete=True,net_r_low=0.0,net_r_high=0.0,
+                    execution_cost_r=0.0,markout_state="unavailable",markout_reason="direction_policy_veto",
+                    invalidation_reason="direction_policy_veto")
+            pending.append((cohort,sig,t))
+        if not pending:
+            return 0
+        if self.conn is None:
+            count=0
+            for cohort,sig,t in pending:
+                key=(cohort,sig.setup_id)
+                if key in self.memory_setups:
+                    continue
+                self.memory_setups.add(key)
+                self.memory_trades.append(t)
+                self.opportunity(cohort,sig.symbol,scan_ms,"recorded","paper_recorded",sig,now_ms,
+                                 {"notification_intent":"silent"})
+                count+=1
+            return count
+        count=0
+        try:
+            for cohort,sig,t in pending:
+                row=self.conn.execute("""INSERT INTO scalp_shadow_outcomes
+                    (cohort,setup_id,trade,status,sent_at_ms)
+                    VALUES (%s,%s,%s::jsonb,%s,%s)
+                    ON CONFLICT DO NOTHING RETURNING setup_id""",
+                    (cohort,sig.setup_id,json.dumps(t),t["status"],now_ms)).fetchone()
+                if row is not None:
+                    self.opportunity(cohort,sig.symbol,scan_ms,"recorded","paper_recorded",sig,now_ms,
+                                     {"notification_intent":"silent"},commit=False)
+                    count+=1
+            self.conn.commit()
+            return count
+        except Exception:
+            self.conn.rollback()
+            raise
+
     def add_path_shadow(self, parent_cohort, signal, now_ms):
         """Independent silent paired execution arm; no parent claim or budget."""
         from .execution_paths import VERSION
@@ -722,6 +766,7 @@ class Journal:
             return
         rows=self.conn.execute("""SELECT cohort,setup_id,trade FROM scalp_shadow_outcomes
             WHERE status IN (%s,%s,%s) OR (trade->'journal_json'->>'costs_complete')='false'
+            OR (trade->'journal_json'->>'markout_state')='pending'
             ORDER BY sent_at_ms LIMIT 200""",ACTIVE).fetchall()
         self.conn.commit()
         deadline=time.monotonic()+budget_seconds
@@ -736,6 +781,9 @@ class Journal:
                                   (json.dumps(t),t["status"],cohort,setup))
                 self.conn.commit()
                 funding(t,client,now_ms)
+                if time.monotonic()<deadline-10:
+                    from .pro_experiments import update_markouts
+                    update_markouts(t,client,now_ms)
                 self.conn.execute("UPDATE scalp_shadow_outcomes SET trade=%s::jsonb,status=%s WHERE cohort=%s AND setup_id=%s",
                                   (json.dumps(t),t["status"],cohort,setup))
                 self.conn.commit()
