@@ -1,5 +1,7 @@
 """Audit regressions. Synthetic closed candles; no live services."""
 import unittest
+import json
+from scalp_sentinel.performance import settle_funding
 from scalp_sentinel.tracker import MINUTE, advance_trade, limit_fillable
 from scalp_sentinel.execution import cost_break_even
 
@@ -44,7 +46,35 @@ class AuditTrackerTests(unittest.TestCase):
         bars = [bar(1,100.5,101.2,100.05,101.1),
                 bar(2,96,96.2,95.8,96.1)]
         out = advance_trade(t, bars)
-        self.assertLessEqual(out["journal_json"]["net_r_low"], -1.1292 + 1e-9)
+        self.assertAlmostEqual(out["journal_json"]["net_r_low"], -1.1292)
+        self.assertIsNone(out["tp2_at_ms"])
+
+    def test_partial_paths_survive_restart_and_short_mirror(self):
+        for side in ("LONG", "SHORT"):
+            with self.subTest(side=side):
+                if side == "LONG":
+                    first, second = bar(1,100.5,101.2,100.05,101.1), bar(2,96,96.2,95.8,96.1)
+                    expected = -1.1292
+                else:
+                    first, second = bar(1,99.5,99.95,98.8,98.9), bar(2,104,104.2,103.8,103.9)
+                    expected = -1.1308
+                pending = advance_trade(trade(side), [first])
+                self.assertEqual(pending["status"], "TP1_HIT")
+                self.assertTrue(pending["journal_json"]["partial_path_pending"])
+                self.assertIsNone(pending["finished_at_ms"])
+                restored = json.loads(json.dumps(pending))
+                out = advance_trade(restored, [second])
+                self.assertEqual(out["status"], "TP1_AMBIGUOUS_EXIT")
+                self.assertAlmostEqual(out["journal_json"]["net_r_low"], expected)
+                self.assertIsNone(out["tp2_at_ms"])
+                settle_funding(out, [])
+                self.assertAlmostEqual(out["journal_json"]["net_r_low"], expected)
+
+    def test_partial_single_possible_exit_has_equal_bounds(self):
+        out = advance_trade(trade(), [bar(1,100.5,101.2,100.05,100.1)])
+        self.assertEqual(out["status"], "TP1_THEN_BREAKEVEN")
+        p = out["journal_json"]
+        self.assertAlmostEqual(p["net_r_low"], p["net_r_high"])
         self.assertIsNone(out["tp2_at_ms"])
 
     def test_touch_without_penetration_cannot_prevent_target_invalidation(self):
