@@ -431,6 +431,79 @@ class Journal:
             ON CONFLICT DO NOTHING""",(cohort,signal.setup_id,json.dumps(t),t["status"],now_ms))
         self.conn.commit()
 
+    def record_pro_idea(self, cohort, signal, now_ms, notify=False):
+        """One transaction for pro claim, paper outcome and notification intent."""
+        status="queued" if notify else "silent"
+        t=paper_trade(signal,now_ms)
+        t.update(cohort=cohort,strategy_version=cohort)
+        t["journal_json"].update(notification_delivery=status,
+                                 research_decision_ms=now_ms)
+        key=(cohort,signal.setup_id)
+        if self.conn is None:
+            if key in self.memory_setups:
+                return False
+            self.memory_setups.add(key)
+            self.memory_trades.append(t)
+            return True
+        try:
+            row=self.conn.execute("""INSERT INTO scalp_setup_claims
+                (cohort,setup_id,symbol,claimed_ms,delivery)
+                VALUES (%s,%s,%s,%s,%s)
+                ON CONFLICT DO NOTHING RETURNING setup_id""",
+                (cohort,signal.setup_id,signal.symbol,now_ms,status)).fetchone()
+            if row is not None:
+                self.conn.execute("""INSERT INTO scalp_shadow_outcomes
+                    (cohort,setup_id,trade,status,sent_at_ms)
+                    VALUES (%s,%s,%s::jsonb,%s,%s)""",
+                    (cohort,signal.setup_id,json.dumps(t),t["status"],now_ms))
+            self.conn.commit()
+            return row is not None
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def pro_notification_transition(self, cohort, signal, status, now_ms):
+        """Never infer delivery from an existing paper record.
+
+        Only a queued intent can be attempted; an interrupted attempt is
+        never automatically retried because Telegram is not idempotent.
+        """
+        transitions={"attempting":("queued",),
+                     "sent":("attempting",),
+                     "failed":("attempting",),
+                     "uncertain":("attempting",)}
+        prior=transitions[status]
+        fields={"notification_delivery":status,"notification_updated_ms":now_ms}
+        if status=="sent":
+            fields.update(telegram_ack_ms=now_ms,
+                          manual_latency_origin="telegram_api_ack",
+                          manual_latency_origin_ms=now_ms)
+        if self.conn is None:
+            for t in self.memory_trades:
+                p=t.get("journal_json",{})
+                if (t.get("cohort")==cohort and p.get("setup_id")==signal.setup_id
+                        and p.get("notification_delivery") in prior):
+                    p.update(fields)
+                    return True
+            return False
+        try:
+            row=self.conn.execute("""UPDATE scalp_setup_claims SET delivery=%s
+                WHERE cohort=%s AND setup_id=%s AND delivery=%s RETURNING setup_id""",
+                (status,cohort,signal.setup_id,prior[0])).fetchone()
+            if row is not None:
+                updated=self.conn.execute("""UPDATE scalp_shadow_outcomes
+                    SET trade=jsonb_set(trade,'{journal_json}',
+                        COALESCE(trade->'journal_json','{}'::jsonb) || %s::jsonb)
+                    WHERE cohort=%s AND setup_id=%s RETURNING setup_id""",
+                    (json.dumps(fields),cohort,signal.setup_id)).fetchone()
+                if updated is None:
+                    raise RuntimeError("missing pro paper record")
+            self.conn.commit()
+            return row is not None
+        except Exception:
+            self.conn.rollback()
+            raise
+
     def add_path_shadow(self, parent_cohort, signal, now_ms):
         """Independent silent paired execution arm; no parent claim or budget."""
         from .execution_paths import VERSION
