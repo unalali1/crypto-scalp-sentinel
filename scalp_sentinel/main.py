@@ -945,6 +945,9 @@ def main():
     try:
         if not runner.journal.lock():
             raise RuntimeError('another_worker_holds_lock')
+        recovered=runner.journal.recover_pro_notification_intents(int(time.time()*1000))
+        if recovered:
+            log.warning('pro_notification_intents_recovered count=%d',recovered)
         log.info('worker_started primary=%s shadow=%s continuous=%s symbols=%d',
                  cfg.primary_strategy,cfg.shadow_enabled,cfg.continuous,len(cfg.symbols))
         if cfg.primary_strategy=='standard':
