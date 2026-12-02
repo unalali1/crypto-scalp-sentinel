@@ -604,7 +604,15 @@ class Journal:
             pending.append((cohort,sig,t))
         if not pending:
             return 0
+        keys={(cohort,sig.setup_id) for cohort,sig,_ in pending}
+        if len(keys)!=len(pending):
+            raise ValueError("duplicate experiment arm identity")
         if self.conn is None:
+            existing=len(keys & self.memory_setups)
+            if existing==len(keys):
+                return 0
+            if existing:
+                raise RuntimeError("partial experiment arm set already exists")
             count=0
             for cohort,sig,t in pending:
                 key=(cohort,sig.setup_id)
@@ -628,6 +636,8 @@ class Journal:
                     self.opportunity(cohort,sig.symbol,scan_ms,"recorded","paper_recorded",sig,now_ms,
                                      {"notification_intent":"silent"},commit=False)
                     count+=1
+            if count not in (0,len(pending)):
+                raise RuntimeError("partial experiment arm set already exists")
             self.conn.commit()
             return count
         except Exception:
