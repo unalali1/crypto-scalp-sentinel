@@ -437,7 +437,10 @@ class Journal:
         t=paper_trade(signal,now_ms)
         t.update(cohort=cohort,strategy_version=cohort)
         t["journal_json"].update(notification_delivery=status,
-                                 research_decision_ms=now_ms)
+                                 setup_id=signal.setup_id,
+                                 research_decision_ms=now_ms,
+                                 paired_latency_origin="common_research_decision",
+                                 paired_latency_origin_ms=now_ms)
         key=(cohort,signal.setup_id)
         if self.conn is None:
             if key in self.memory_setups:
@@ -516,7 +519,9 @@ class Journal:
                               parent_setup=signal.setup_id,
                               experiment_version="paired-path-v3",
                               paired_comparison=True, shadow_only=True,
-                              notification_policy="silent-path-v3")
+                              notification_policy="silent-path-v3",
+                              paired_latency_origin="common_research_decision",
+                              paired_latency_origin_ms=now_ms)
         trade=paper_trade(paired,now_ms)
         trade.update(cohort=cohort,strategy_version=cohort)
         key=(cohort,signal.setup_id)
