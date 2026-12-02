@@ -218,8 +218,8 @@ def merge_equivalent_paths(paths):
 def advance_paths(trade,candles,agg_loader=None):
     trade=dict(trade)
     p=trade["journal_json"]=dict(trade.get("journal_json") or {})
-    if p.get("execution_version")!=VERSION or p.get("entry_mode")!="passive_limit":
-        raise ValueError("path engine requires versioned passive policy")
+    if p.get("execution_version")!=VERSION or p.get("entry_mode") not in ("passive_limit","market_delayed_proxy"):
+        raise ValueError("path engine requires versioned execution policy")
     if p.get("execution_paths"):
         paths={Path(**x) for x in p["execution_paths"]}
     elif trade["status"]=="AWAITING_ENTRY":
@@ -234,6 +234,48 @@ def advance_paths(trade,candles,agg_loader=None):
         ts=int(bar[0])
         if ts!=trade["last_checked_ms"]+MINUTE:
             raise ValueError("noncontiguous 1m candles")
+        if p.get("entry_mode")=="market_delayed_proxy" and any(x.phase=="AWAITING_ENTRY" for x in paths):
+            # One deterministic first eligible future full-minute open.
+            # No retrospective claim of a bid/ask or exact second fill.
+            if ts<trade["sent_at_ms"]+p["fill_delay_ms"]:
+                trade["last_checked_ms"]=ts
+                continue
+            from .engine import price_round
+            from .execution import cost_break_even
+            sign=1 if trade["side"]=="LONG" else -1
+            opening=float(bar[1])
+            if not isfinite(opening) or opening<=0:
+                raise ValueError("invalid market proxy open")
+            deadline=min(trade["sent_at_ms"]+p["entry_window_ms"],
+                         p.get("expires_at_ms",trade["sent_at_ms"]+p["entry_window_ms"]))
+            fill=price_round(opening*(1+sign*(p["spread_bps"]/2+p["slippage_bps"])/10000),
+                             p["tick_size"],up=sign==1)
+            risk=sign*(fill-trade["stop_price"])
+            cost=(2*p["fee_bps"]+p["exit_friction_bps"])/10000*fill/risk if risk>0 else None
+            reason=None
+            if ts+MINUTE>deadline:
+                reason="entry_window_expired"
+            elif not p["price_min"]<=fill<=p["price_max"] or risk<=0:
+                reason="entry_drift_or_stop"
+            elif not .55<=risk/p["entry_atr5"]<=2.50 or risk/fill>.015:
+                reason="entry_risk"
+            elif cost is None or cost>p["max_entry_cost_r"]:
+                reason="entry_cost"
+            if reason:
+                paths={replace(x,phase="NO_ENTRY",exit_time=ts) if x.phase=="AWAITING_ENTRY" else x for x in paths}
+                p["market_proxy_rejection"]=reason
+                trade["last_checked_ms"]=ts
+                break
+            trade.update(entry_price=fill,
+                         tp1_price=price_round(fill+sign*p["tp1_r"]*risk,p["tick_size"],up=sign==1),
+                         tp2_price=price_round(fill+sign*p["tp2_r"]*risk,p["tick_size"],up=sign==1))
+            p["be_stop_price"]=(cost_break_even(fill,sign,p["fee_bps"],p["exit_friction_bps"],p["tick_size"])
+                                if p.get("cost_adjusted_be") else fill)
+            p.update(actual_entry_drift_bps=sign*(fill-p["reference_entry"])/p["reference_entry"]*10000,
+                     proxy_open_price=opening,proxy_fill_ms=ts,
+                     realized_proxy_delay_ms=ts-trade["sent_at_ms"],
+                     entry_friction_embedded=True,entry_friction_r=abs(fill-opening)/risk)
+            paths={replace(x,phase="OPEN",filled=ts) if x.phase=="AWAITING_ENTRY" else x for x in paths}
         candidates={q for path in paths for q in _bar_paths(path,bar,trade,p)}
         # Spend a public request only when OHLC leaves multiple feasible paths.
         if agg_loader is not None and len(candidates)>1 and any(x.phase in ACTIVE_PHASES for x in paths):
