@@ -155,10 +155,11 @@ def _concentration(rows):
     return max(max(symbols.values(),default=0),max(days.values(),default=0))/total if total else None
 
 
-def cohort_report(trades,plan,arm,asof_ms):
+def cohort_report(trades,plan,arm,asof_ms,control_export=None):
     validate_plan(plan)
     if arm not in plan["arms"]:
         raise ValueError("unregistered arm")
+    trades=list(trades)
     rows,issues,recent,end=mature_rows(trades,plan,arm,asof_ms)
     complete=[r for r in rows.values() if r["value"] is not None]
     n=len(complete)
@@ -192,7 +193,11 @@ def cohort_report(trades,plan,arm,asof_ms):
         reasons.append("block_lower_bound_not_positive")
     # Independent matched random/inverted controls are mandatory. Never
     # infer them from the observed candidate returns.
-    reasons.append("matched_null_controls_not_verified")
+    null=matched_null_report(trades,plan,arm,asof_ms,control_export)
+    if not null["passed"]:
+        reasons.append("matched_null_controls_not_verified")
+    if asof_ms<plan["end_ms"]+plan["horizon_ms"]:
+        reasons.append("preregistered_window_not_mature")
     return dict(protocol=VERSION,study_id=plan["study_id"],arm=arm,
                 window_start_ms=plan["start_ms"],mature_cutoff_exclusive_ms=end,
                 matured_ideas=len(rows),recent_ideas=recent,resolved=n,
@@ -203,7 +208,9 @@ def cohort_report(trades,plan,arm,asof_ms):
                 primary_all_idea_mean_low_r=mean if not unresolved else None,
                 double_cost_mean_low_r=stress if not unresolved else None,
                 block_lower_bounds=bounds,positive_gain_concentration=concentration,
-                data_gap_rate=gap_rate,reasons=reasons,pass_all=False,
+                data_gap_rate=gap_rate,matched_null=null,reasons=reasons,
+                pass_all=not reasons,
+                external_control_provenance_requires_review=True,
                 note="Research only; no automatic promotion or release gate.")
 
 
@@ -211,6 +218,7 @@ def paired_report(trades,plan,left,right,asof_ms):
     validate_plan(plan)
     if left==right or left not in plan["arms"] or right not in plan["arms"]:
         raise ValueError("distinct registered arms required")
+    trades=list(trades)
     a,ai,_,_=mature_rows(trades,plan,left,asof_ms)
     b,bi,_,_=mature_rows(trades,plan,right,asof_ms)
     deltas=[]
@@ -273,7 +281,12 @@ def matched_null_report(trades,plan,arm,asof_ms,control_export):
     if issues or len(candidates)<150:
         return reject("candidate_sample_incomplete")
     controls={}
-    for row in control_export.get("rows",[]):
+    control_rows=control_export.get("rows")
+    if not isinstance(control_rows,list):
+        return reject("invalid_control_rows")
+    for row in control_rows:
+        if not isinstance(row,dict):
+            return reject("invalid_control_rows")
         key=row.get("key")
         if not isinstance(key,str) or key in controls:
             return reject("duplicate_or_missing_control_key")
@@ -295,11 +308,15 @@ def matched_null_report(trades,plan,arm,asof_ms,control_export):
                 values[side]=0.0
             elif outcome.get("status") in ACTIVE or outcome.get("status")=="DATA_GAP":
                 return reject("unresolved_control_outcome")
-            else:
+            elif outcome.get("status") in ("STOPPED","TP2_HIT","TP1_THEN_BREAKEVEN",
+                    "TP1_THEN_STOP","TIMEOUT","TP1_TIMEOUT","AMBIGUOUS_ENTRY",
+                    "AMBIGUOUS_EXIT","TP1_AMBIGUOUS_EXIT"):
                 value=_number(outcome.get("net_r_low"))
                 if value is None:
                     return reject("unresolved_control_outcome")
                 values[side]=value
+            else:
+                return reject("unknown_control_status")
         if abs(values[candidate["side"]]-candidate["value"])>1e-8:
             return reject("candidate_replay_mismatch")
         opposite="SHORT" if candidate["side"]=="LONG" else "LONG"
@@ -322,3 +339,35 @@ def matched_null_report(trades,plan,arm,asof_ms,control_export):
                   passed=p<alpha and observed>inverted,
                   reason=None if p<alpha and observed>inverted else "matched_null_not_passed")
     return result
+
+
+def main():
+    """Run a bounded read-only offline study from frozen JSON inputs."""
+    import argparse
+    import json
+    from pathlib import Path
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("export",help="JSON with plan, asof_ms, trades and optional controls")
+    args=parser.parse_args()
+    file=Path(args.export)
+    if file.stat().st_size>100_000_000:
+        parser.error("study export exceeds 100 MB")
+    payload=json.loads(file.read_text(encoding="utf-8"))
+    plan=payload["plan"]
+    validate_plan(plan)
+    trades=payload["trades"]
+    if not isinstance(trades,list) or len(trades)>100000:
+        parser.error("invalid or oversized trade list")
+    asof=payload["asof_ms"]
+    controls=payload.get("controls",{})
+    arms=list(plan["arms"])
+    report=dict(protocol=VERSION,plan=plan,asof_ms=asof,
+                arms=[cohort_report(trades,plan,arm,asof,controls.get(arm)) for arm in arms],
+                paired=[paired_report(trades,plan,left,right,asof)
+                        for i,left in enumerate(arms) for right in arms[i+1:]],
+                release_authorization=False,automatic_promotion=False)
+    print(json.dumps(report,indent=2,allow_nan=False))
+
+
+if __name__=="__main__":
+    main()
