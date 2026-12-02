@@ -215,7 +215,31 @@ def advance_trade(trade, candles):
                         # TP1 activates break-even immediately. OHLC cannot
                         # order TP1 -> entry/BE -> TP2 within this same candle.
                         be_touched = high >= be_level if short else low <= be_level
-                        if modern and be_touched:
+                        if modern and be_touched and policy.get('cost_model') == 'paper-v2':
+                            # TP1 occurred, but the BE touch may have been before
+                            # TP1. Persist the feasible completed paths and keep
+                            # tracking the surviving remainder, if any.
+                            sign = -1 if short else 1
+                            exits = []
+                            if sign*(opening-tp2) >= 0:
+                                trade.update(status='TP2_HIT', tp2_at_ms=opened, finished_at_ms=opened)
+                            else:
+                                exits.append(dict(price=be_level, time=opened, kind='BE'))
+                                if tp2_hit:
+                                    exits.append(dict(price=tp2, time=opened, kind='TP2'))
+                                policy['partial_exit_paths'] = exits
+                                if (not tp2_hit and sign*(opening-tp1) < 0
+                                        and sign*(closing-be_level) > 0):
+                                    trade['status'] = 'TP1_HIT'
+                                    policy['partial_path_pending'] = True
+                                else:
+                                    trade['status'] = ('TP1_AMBIGUOUS_EXIT' if tp2_hit
+                                                       else 'TP1_THEN_BREAKEVEN')
+                                    trade['finished_at_ms'] = opened
+                                    if not tp2_hit:
+                                        trade['stop_at_ms'] = opened
+                                        policy['exit_price'] = be_level
+                        elif modern and be_touched:
                             trade["status"] = "TP1_AMBIGUOUS_EXIT"
                             trade["finished_at_ms"] = opened
                         elif tp2_hit:
@@ -245,6 +269,26 @@ def advance_trade(trade, candles):
                         opening=float(candle[1])
                         if policy.get("cost_model") and opening>0:
                             policy["exit_price"] = max(opening,effective_stop) if short else min(opening,effective_stop)
+        if policy.get('partial_path_pending') and trade['status'] not in ACTIVE:
+            # Merge the surviving path's actual final exit with the closed
+            # alternatives saved in earlier bars. Never assume an untouched TP2.
+            exits = list(policy['partial_exit_paths'])
+            terminal = trade['status']
+            if terminal == 'TP2_HIT':
+                exits.append(dict(price=tp2,time=opened,kind='TP2'))
+            elif terminal == 'TP1_AMBIGUOUS_EXIT':
+                exits.extend([dict(price=be_level,time=opened,kind='BE'),
+                              dict(price=tp2,time=opened,kind='TP2')])
+            elif terminal == 'TP1_TIMEOUT':
+                exits.append(dict(price=float(candle[1]),time=opened,kind='TIMEOUT'))
+            elif terminal in ('TP1_THEN_BREAKEVEN','TP1_THEN_STOP'):
+                exits.append(dict(price=policy.get('exit_price',policy.get('be_stop_price',entry)),
+                                  time=opened,kind='BE'))
+            else:
+                raise ValueError('unexpected partial path terminal state')
+            policy['partial_exit_paths'] = list({(x['price'],x['time'],x['kind']):x for x in exits}.values())
+            policy['partial_path_pending'] = False
+            trade.update(status='TP1_AMBIGUOUS_EXIT',tp2_at_ms=None,stop_at_ms=None)
         trade["last_checked_ms"] = opened
         if trade.get("filled_at_ms") is not None:
             sign = -1 if short else 1
