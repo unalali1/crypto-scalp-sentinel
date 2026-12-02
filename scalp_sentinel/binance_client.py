@@ -151,6 +151,29 @@ class BinanceClient:
         """Fetch and validate the latest fully closed 1h candles (cached hourly)."""
         return self._closed_candles(symbol, "1h", 3_600_000, now_ms, limit=120)
 
+    def premium_index_map(self, now_ms):
+        """Fetch funding rate and mark-vs-index premium for all USD-M perpetuals once per 5m."""
+        rows = self.cached(("ALL", "standard", "premiumIndex"), now_ms // 300000, "/fapi/v1/premiumIndex")
+        out = {}
+        if not isinstance(rows, list):
+            return out
+        for row in rows:
+            sym = row.get("symbol")
+            if not sym:
+                continue
+            try:
+                mark = float(row["markPrice"])
+                index = float(row["indexPrice"])
+                funding = float(row["lastFundingRate"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if all(isfinite(v) for v in (mark, index, funding)) and index > 0:
+                out[sym] = {
+                    "funding_rate": funding,
+                    "premium_bps": (mark - index) / index * 10_000,
+                }
+        return out
+
     def context_candles(self, symbol, timeframe, now_ms):
         """Fetch and validate the latest fully closed 4h or UTC daily candle."""
         durations = {"4h": 14400000, "1d": 86400000}

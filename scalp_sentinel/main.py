@@ -23,6 +23,7 @@ from .tracker import track_signals
 from .standard import assess as assess_standard
 from .standard_quality import enhanced, rank
 from .standard_shadow_pro import PRO_COHORT, assess_pro, select_pro_candidates
+from .standard_shadow_pro_v2 import PRO_V2_COHORT, assess_pro_v2, rank_pro_v2
 
 log=logging.getLogger('sentinel')
 
@@ -315,9 +316,10 @@ class Runner:
         self.snapshots={}
         peers=self.journal.active('primary')+self.journal.active(SCORE_LOW_COHORT)
         pro_peers=self.journal.active(PRO_COHORT) if pro and getattr(self.cfg,'standard_pro_shadow',False) else []
+        pro_v2_peers=self.journal.active(PRO_V2_COHORT) if pro and getattr(self.cfg,'standard_pro_v2_shadow',False) else []
         wanted=set(symbols)
         if pro:
-            wanted.update(p['symbol'] for p in peers+pro_peers)
+            wanted.update(p['symbol'] for p in peers+pro_peers+pro_v2_peers)
             if 'BTCUSDT' in self.exchange:
                 wanted.add('BTCUSDT')
         candidates=[]
@@ -377,7 +379,8 @@ class Runner:
         self.standard_decisions=[]
         fresh_books={}
         pro_shadow_enabled=pro and getattr(self.cfg,'standard_pro_shadow',False)
-        if pro and (candidates or pro_shadow_enabled):
+        pro_v2_enabled=pro and getattr(self.cfg,'standard_pro_v2_shadow',False)
+        if pro and (candidates or pro_shadow_enabled or pro_v2_enabled):
             try:
                 books=self.client.get('/fapi/v1/ticker/bookTicker')
                 fresh_books={b['symbol']:b for b in books} if isinstance(books,list) else {}
@@ -398,6 +401,8 @@ class Runner:
         delivered=self.deliver(ready,'primary',now_ms)
         if pro_shadow_enabled:
             self.run_pro_shadows(symbols,fresh_books,pro_peers,now_ms)
+        if pro_v2_enabled:
+            self.run_pro_v2_shadows(symbols,fresh_books,pro_v2_peers,now_ms)
         self.full_bucket=bucket
         duration=int((time.monotonic()-started)*1000)
         metrics=dict(symbols=len(symbols),assessed=assessed,eligible=eligible,
@@ -475,18 +480,106 @@ class Runner:
             sig.journal.update(shadow_only=True,notification_policy='pro-shadow-v1')
             self.journal.add_shadow(PRO_COHORT,sig,decision_ms)
             recorded+=1
-            if getattr(self.cfg,'pro_telegram_enabled',False) and not self.cfg.dry_run:
+            tg_cohort=getattr(self.cfg,'pro_telegram_cohort','standard-pro-v2')
+            if getattr(self.cfg,'pro_telegram_enabled',False) and tg_cohort in (PRO_COHORT,'both') and not self.cfg.dry_run:
                 try:
                     send_telegram(self.cfg.telegram_token,self.cfg.telegram_chat_id,
                                   format_pro_signal(sig,self.cfg.timezone))
                 except Exception as exc:
-                    log.warning('pro_shadow_telegram_failed symbol=%s kind=%s',sig.symbol,type(exc).__name__)
+                    log.warning('pro_shadow_telegram_failed cohort=%s symbol=%s kind=%s',PRO_COHORT,sig.symbol,type(exc).__name__)
             log.info('pro_shadow_recorded cohort=%s symbol=%s side=%s setup=%s quality=%.2f cost_r=%.3f regime=%s',
                      PRO_COHORT,sig.symbol,sig.side,sig.strategy_version,
                      getattr(sig,'quality_score',0.0),sig.journal.get('estimated_cost_r',0.0),
                      sig.journal.get('regime','?'))
         log.info('pro_shadow_scan cohort=%s assessed=%d eligible=%d ready=%d recorded=%d reasons=%s',
                  PRO_COHORT,assessed,eligible,len(ready),recorded,json.dumps(reasons,sort_keys=True))
+
+    def run_pro_v2_shadows(self, symbols, fresh_books, pro_v2_peers, now_ms):
+        """Evaluate and paper-record standard-pro-v2 in parallel with v1."""
+        btc=self.snapshots.get('BTCUSDT')
+        premium_map={}
+        if hasattr(self.client,'premium_index_map'):
+            try:
+                premium_map=self.client.premium_index_map(now_ms)
+            except Exception:
+                log.warning('pro_v2_premium_index_unavailable')
+        assessed=eligible=recorded=0
+        reasons={}
+        ready=[]
+        for sym in symbols:
+            snap=self.snapshots.get(sym)
+            if not snap or sym not in self.exchange:
+                continue
+            if '1h' not in snap and hasattr(self.client,'hourly_candles'):
+                try:
+                    snap['1h']=self.client.hourly_candles(sym,now_ms)
+                except Exception:
+                    snap['1h']=[]
+            if hasattr(self.client,'context_candles'):
+                for tf in ('4h','1d'):
+                    if tf not in snap:
+                        try:
+                            snap[tf]=self.client.context_candles(sym,tf,now_ms)
+                        except Exception:
+                            snap[tf]=[]
+            tick=next(f['tickSize'] for f in self.exchange[sym]['filters'] if f['filterType']=='PRICE_FILTER')
+            zones=detect_confluences(sym,snap,tick,timeframes=('4h','1d'),max_age=24,max_distance_atr=None)
+            try:
+                signals,prefilter=assess_pro_v2(sym,snap,tick,btc,self.cfg,
+                                                premium_info=premium_map.get(sym),
+                                                confluence_zones=zones)
+            except Exception as exc:
+                reasons['pro2_eval_error']=reasons.get('pro2_eval_error',0)+1
+                log.warning('pro_v2_eval_failed symbol=%s kind=%s',sym,type(exc).__name__)
+                continue
+            for reason in prefilter:
+                reasons[reason]=reasons.get(reason,0)+1
+            for sig in signals:
+                assessed+=1
+                for name,passed in sig.checks.items():
+                    if not passed:
+                        reasons[name]=reasons.get(name,0)+1
+                if not sig.eligible:
+                    continue
+                eligible+=1
+                stop_cd=getattr(self.cfg,'pro_stop_cooldown_minutes',75)
+                if not self.journal.stop_cooldown_ok(PRO_V2_COHORT,sym,sig.side,stop_cd,now_ms):
+                    reasons['pro2_stop_cooldown']=reasons.get('pro2_stop_cooldown',0)+1
+                    continue
+                book=fresh_books.get(sym) or snap.get('book',{})
+                decision_ms=int(time.time()*1000)
+                reason=prepare(sig,book,decision_ms,self.cfg)
+                if reason:
+                    reasons[reason]=reasons.get(reason,0)+1
+                    continue
+                snap['book']=book
+                rank_pro_v2(sig,self.cfg)
+                ready.append(sig)
+        tg_cohort=getattr(self.cfg,'pro_telegram_cohort','standard-pro-v2')
+        for sig,block_reason in select_pro_candidates(ready,pro_v2_peers,self.snapshots,self.cfg.pro_correlation_threshold):
+            if block_reason:
+                reasons[block_reason]=reasons.get(block_reason,0)+1
+                continue
+            decision_ms=int(time.time()*1000)
+            if not self.journal.claim(PRO_V2_COHORT,sig,decision_ms):
+                reasons['pro2_setup_already_used']=reasons.get('pro2_setup_already_used',0)+1
+                continue
+            sig.journal.update(shadow_only=True,notification_policy='pro-shadow-v2')
+            self.journal.add_shadow(PRO_V2_COHORT,sig,decision_ms)
+            recorded+=1
+            if getattr(self.cfg,'pro_telegram_enabled',False) and tg_cohort in (PRO_V2_COHORT,'both') and not self.cfg.dry_run:
+                try:
+                    send_telegram(self.cfg.telegram_token,self.cfg.telegram_chat_id,
+                                  format_pro_signal(sig,self.cfg.timezone))
+                except Exception as exc:
+                    log.warning('pro_shadow_telegram_failed cohort=%s symbol=%s kind=%s',PRO_V2_COHORT,sig.symbol,type(exc).__name__)
+            log.info('pro_shadow_recorded cohort=%s symbol=%s side=%s setup=%s quality=%.2f cost_r=%.3f regime=%s rs_bps=%.1f mtf=%s session=%s',
+                     PRO_V2_COHORT,sig.symbol,sig.side,sig.strategy_version,
+                     getattr(sig,'quality_score',0.0),sig.journal.get('estimated_cost_r',0.0),
+                     sig.journal.get('regime','?'),sig.journal.get('rs_vs_btc_bps',0.0),
+                     sig.journal.get('mtf_confluence','neutral'),sig.journal.get('session','?'))
+        log.info('pro_shadow_scan cohort=%s assessed=%d eligible=%d ready=%d recorded=%d reasons=%s',
+                 PRO_V2_COHORT,assessed,eligible,len(ready),recorded,json.dumps(reasons,sort_keys=True))
 
     def standard_maintenance(self,now_ms):
         if self.cfg.dry_run:
@@ -805,8 +898,9 @@ def main():
         if cfg.primary_strategy=='standard':
             log.info('standard_score_filter enabled=%s min_score=%.2f silent_cohort=%s',
                      cfg.standard_enhanced,cfg.standard_min_score,SCORE_LOW_COHORT)
-            log.info('standard_operating_config advisory_only=true daily_loss_gate=false portfolio_gates=false paper_cooldown=false signal_cap=false enhanced=%s regime_filter=%s primary_paused=%s pro_shadow=%s illustrative_risk_pct=%.2f hold_minutes=%d daily_summary=%s report_hour=%d timezone=%s',
+            log.info('standard_operating_config advisory_only=true daily_loss_gate=false portfolio_gates=false paper_cooldown=false signal_cap=false enhanced=%s regime_filter=%s primary_paused=%s pro_shadow=%s pro_v2_shadow=%s pro_tg=%s/%s illustrative_risk_pct=%.2f hold_minutes=%d daily_summary=%s report_hour=%d timezone=%s',
                      cfg.standard_enhanced,cfg.regime_filter_mode,cfg.primary_notifications_paused,cfg.standard_pro_shadow,
+                     cfg.standard_pro_v2_shadow,cfg.pro_telegram_enabled,cfg.pro_telegram_cohort,
                      cfg.risk_per_trade_pct,cfg.max_hold_minutes,cfg.daily_summary_enabled,cfg.daily_summary_hour,cfg.timezone)
         failures=0
         while not stop.is_set():

@@ -177,7 +177,8 @@ def advance_trade(trade, candles):
                 trade["status"] = "TP1_TIMEOUT" if state == "TP1_HIT" else "TIMEOUT"
                 trade["finished_at_ms"] = opened
             else:
-                effective_stop = (entry if state == "TP1_HIT" and
+                be_level = policy.get("be_stop_price", entry)
+                effective_stop = (be_level if state == "TP1_HIT" and
                                   modern else stop)
                 stop_hit = high >= effective_stop if short else low <= effective_stop
                 tp1_hit = low <= tp1 if short else high >= tp1
@@ -200,8 +201,8 @@ def advance_trade(trade, candles):
                     elif tp1_hit:
                         trade["tp1_at_ms"] = opened
                         # TP1 activates break-even immediately. OHLC cannot
-                        # order TP1 -> entry -> TP2 within this same candle.
-                        be_touched = high >= entry if short else low <= entry
+                        # order TP1 -> entry/BE -> TP2 within this same candle.
+                        be_touched = high >= be_level if short else low <= be_level
                         if modern and be_touched:
                             trade["status"] = "TP1_AMBIGUOUS_EXIT"
                             trade["finished_at_ms"] = opened

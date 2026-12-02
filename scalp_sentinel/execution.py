@@ -100,7 +100,12 @@ def prepare_standard(signal, book, now_ms, cfg):
     market_risk = sign*(market-signal.stop)
     tp1_r = getattr(signal, 'tp1_r', 1.5)
     tp2_r = getattr(signal, 'tp2_r', 2.5)
+    tp1_fraction = getattr(signal, 'tp1_fraction', .5)
     hold_minutes = getattr(signal, 'max_hold_minutes_override', None) or cfg.max_hold_minutes
+    be_stop = entry
+    if getattr(signal, 'cost_adjusted_be', False):
+        roundtrip_frac = (2*cfg.fee_bps+exit_bps)/10000
+        be_stop = price_round(entry*(1+sign*roundtrip_frac), signal.tick_size, up=sign == 1)
     signal.entry = entry
     signal.tp1 = price_round(entry+sign*tp1_r*risk, signal.tick_size, up=sign == 1)
     signal.tp2 = price_round(entry+sign*tp2_r*risk, signal.tick_size, up=sign == 1)
@@ -109,7 +114,9 @@ def prepare_standard(signal, book, now_ms, cfg):
         entry_mode='passive_limit', entry_window_ms=cfg.entry_window_minutes*60000,
         max_hold_ms=hold_minutes*60000, invalidate_target_before_entry=True,
         fee_bps=cfg.fee_bps, slippage_bps=cfg.slippage_bps, exit_friction_bps=exit_bps,
-        tp1_fraction=.5, tp1_r=tp1_r, tp2_r=tp2_r, decision_ms=now_ms, setup_id=signal.setup_id,
+        tp1_fraction=tp1_fraction, tp1_r=tp1_r, tp2_r=tp2_r, be_stop_price=be_stop,
+        cost_adjusted_be=bool(getattr(signal, 'cost_adjusted_be', False)),
+        decision_ms=now_ms, setup_id=signal.setup_id,
         quote_at_decision=quote, reference_entry=reference, spread_bps=spread,
         bid=bid, ask=ask, bid_qty=bq, ask_qty=aq,
         top_book_notional_usdt=min(bid*bq, ask*aq),
