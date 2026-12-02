@@ -1,6 +1,7 @@
 """Read-only public Binance USD-M futures REST client."""
 import threading
 from .request_budget import RequestBudget
+from contextlib import contextmanager
 import time
 from math import isfinite
 from concurrent.futures import ThreadPoolExecutor
@@ -101,12 +102,18 @@ class BinanceClient:
             self._cache[key] = (bucket, value)
         return value
 
-    def scalp_snapshot(self, symbol, now_ms, deadline=None):
-        self._local.deadline = deadline if deadline is not None else float('inf')
+    @contextmanager
+    def deadline_scope(self,deadline):
+        previous=getattr(self._local,"deadline",float("inf"))
+        self._local.deadline=min(previous,deadline) if deadline is not None else previous
         try:
-            return self._scalp_snapshot(symbol, now_ms)
+            yield
         finally:
-            self._local.deadline = float('inf')
+            self._local.deadline=previous
+
+    def scalp_snapshot(self, symbol, now_ms, deadline=None):
+        with self.deadline_scope(deadline):
+            return self._scalp_snapshot(symbol, now_ms)
 
     def _scalp_snapshot(self, symbol, now_ms):
         """Small, closed-candle snapshot for the standard 5m strategies."""
