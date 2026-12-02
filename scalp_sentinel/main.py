@@ -299,10 +299,11 @@ class Runner:
         return sent
 
     def decision_now(self):
-        return self.exchange_clock.now() if self.exchange_clock is not None else int(time.time()*1000)
+        clock=getattr(self,'exchange_clock',None)
+        return clock.now() if clock is not None else int(time.time()*1000)
 
     def prepare_at_exchange_time(self, signal, book, decision_ms):
-        if self.exchange_clock is not None and book.get("time") is not None:
+        if getattr(self,"exchange_clock",None) is not None and book.get("time") is not None:
             try:
                 fresh=self.exchange_clock.quote_fresh(int(book["time"]))
             except (TypeError,ValueError,OverflowError):
