@@ -10,7 +10,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as
 from .binance_client import BinanceClient, BinanceError, DataPending
 from .config import Config
 from .engine import evaluate, prefilter_rejections
-from .execution import prepare
+from .execution import prepare, final_pro_checks
 from .exchange_clock import ExchangeClock
 from .journal import Journal, SCORE_LOW_COHORT
 from .notifier import format_pro_signal, format_signal, send_telegram
@@ -422,6 +422,7 @@ class Runner:
                 rank(signal,self.snapshots[signal.symbol],self.snapshots,peers,self.cfg)
             ready.append(signal)
         # Collect both selectors before freezing the common executable quote.
+        self.pro_final_zones={}
         pro_batches=[]
         if pro_shadow_enabled:
             pro_batches.append(self.run_pro_shadows(symbols,fresh_books,pro_peers,now_ms,collect_only=True))
@@ -504,6 +505,11 @@ class Runner:
                 reasons[reason]=reasons.get(reason,0)+1
                 continue
             snap=self.snapshots[sig.symbol]
+            zones=getattr(self,'pro_final_zones',{}).get(sig.symbol,[])
+            reason=final_pro_checks(sig,snap,zones,self.cfg)
+            if reason:
+                reasons[reason]=reasons.get(reason,0)+1
+                continue
             snap['book']=book
             sig.journal.update(common_decision_ms=decision_ms,
                                quote_source_ms=int(book['time']),
@@ -589,6 +595,9 @@ class Runner:
                             snap[tf]=[]
             tick=next(f['tickSize'] for f in self.exchange[sym]['filters'] if f['filterType']=='PRICE_FILTER')
             zones=detect_confluences(sym,snap,tick,timeframes=('4h','1d'),max_age=24,max_distance_atr=None)
+            if not hasattr(self,'pro_final_zones'):
+                self.pro_final_zones={}
+            self.pro_final_zones[sym]=zones
             try:
                 signals,prefilter=assess_pro_v2(sym,snap,tick,btc,self.cfg,
                                                 premium_info=premium_map.get(sym),
