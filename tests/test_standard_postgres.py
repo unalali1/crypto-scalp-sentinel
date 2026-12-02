@@ -180,6 +180,27 @@ class PostgresForward(unittest.TestCase):
         self.assertNotIn("telegram_ack_ms",t["journal_json"])
         self.assertEqual(t["sent_at_ms"],NOW)
 
+    def test_pro_notification_restart_preserves_paper_and_never_resends(self):
+        c=self.storage(); j=Journal(c.conn)
+        self.assertTrue(j.lock())
+        cohort="standard-pro-v2"
+        queued=signal(symbol="QUEUED"); prepare(queued,snap()['book'],NOW,settings())
+        attempting=signal(symbol="ATTEMPT"); prepare(attempting,snap()['book'],NOW,settings())
+        self.assertTrue(j.record_pro_idea(cohort,queued,NOW,notify=True))
+        self.assertTrue(j.record_pro_idea(cohort,attempting,NOW,notify=True))
+        self.assertTrue(j.pro_notification_transition(cohort,attempting,"attempting",NOW+1000))
+        c.close(); self.resources.remove(c)
+        c2=self.storage(); j2=Journal(c2.conn)
+        self.assertTrue(j2.lock())
+        self.assertEqual(j2.recover_pro_notification_intents(NOW+2000),2)
+        self.assertEqual(j2.recover_pro_notification_intents(NOW+3000),0)
+        rows={t["symbol"]:t["journal_json"] for t in j2.active(cohort)}
+        self.assertEqual(rows["QUEUED"]["notification_delivery"],"failed")
+        self.assertEqual(rows["ATTEMPT"]["notification_delivery"],"uncertain")
+        self.assertNotIn("telegram_ack_ms",rows["ATTEMPT"])
+        self.assertFalse(j2.pro_notification_transition(cohort,attempting,"attempting",NOW+4000))
+        self.assertFalse(j2.record_pro_idea(cohort,queued,NOW,notify=True))
+
     def test_concurrent_pro_recording_and_ack(self):
         from concurrent.futures import ThreadPoolExecutor
         c1=self.storage(); j1=Journal(c1.conn)
