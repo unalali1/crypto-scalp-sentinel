@@ -462,9 +462,12 @@ class Runner:
         assessed=eligible=recorded=0
         reasons={}
         ready=[]
+        scan_ms=now_ms//300000*300000
         for sym in symbols:
             snap=self.snapshots.get(sym)
             if not snap or sym not in self.exchange:
+                self.journal.opportunity(PRO_COHORT,sym,scan_ms,"prefilter","missing_snapshot",
+                                         observed_ms=self.decision_now())
                 continue
             if '1h' not in snap and hasattr(self.client,'hourly_candles'):
                 try:
@@ -476,8 +479,13 @@ class Runner:
                 signals,prefilter=assess_pro(sym,snap,tick,btc,self.cfg)
             except Exception as exc:
                 reasons['pro_eval_error']=reasons.get('pro_eval_error',0)+1
+                self.journal.opportunity(PRO_COHORT,sym,scan_ms,"prefilter","selector_error",
+                                         observed_ms=self.decision_now(),details={"error_kind":type(exc).__name__})
                 log.warning('pro_shadow_eval_failed symbol=%s kind=%s',sym,type(exc).__name__)
                 continue
+            if prefilter:
+                self.journal.opportunity(PRO_COHORT,sym,scan_ms,"prefilter","selector_prefilter",
+                                         observed_ms=self.decision_now(),details={"reasons":list(prefilter)})
             for reason in prefilter:
                 reasons[reason]=reasons.get(reason,0)+1
             for sig in signals:
@@ -485,17 +493,19 @@ class Runner:
                 for name,passed in sig.checks.items():
                     if not passed:
                         reasons[name]=reasons.get(name,0)+1
+                self.journal.opportunity(PRO_COHORT,sym,scan_ms,"assessment",
+                    "eligible" if sig.eligible else "checks_failed",sig,self.decision_now())
                 if not sig.eligible:
                     continue
                 eligible+=1
                 ready.append(sig)
-        batch=(PRO_COHORT,ready,pro_peers,reasons,assessed,eligible)
+        batch=(PRO_COHORT,ready,pro_peers,reasons,assessed,eligible,scan_ms)
         if collect_only:
             return batch
         self.finalize_pro_batches([batch])
 
     def record_pro_batch(self, batch, fresh_books, decision_ms, quote_bounds):
-        cohort, candidates, peers, reasons, assessed, eligible = batch
+        cohort, candidates, peers, reasons, assessed, eligible, scan_ms = batch
         ready=[]
         recorded=0
         for sig in candidates:
@@ -503,12 +513,14 @@ class Runner:
             reason=self.prepare_at_exchange_time(sig,book,decision_ms,quote_bounds)
             if reason:
                 reasons[reason]=reasons.get(reason,0)+1
+                self.journal.opportunity(cohort,sig.symbol,scan_ms,"execution",reason,sig,decision_ms)
                 continue
             snap=self.snapshots[sig.symbol]
             zones=getattr(self,'pro_final_zones',{}).get(sig.symbol,[])
             reason=final_pro_checks(sig,snap,zones,self.cfg)
             if reason:
                 reasons[reason]=reasons.get(reason,0)+1
+                self.journal.opportunity(cohort,sig.symbol,scan_ms,"execution",reason,sig,decision_ms)
                 continue
             snap['book']=book
             sig.journal.update(common_decision_ms=decision_ms,
@@ -518,18 +530,22 @@ class Runner:
                 rank(sig,snap,self.snapshots,peers,self.cfg)
             else:
                 rank_pro_v2(sig,self.cfg)
+            self.journal.opportunity(cohort,sig.symbol,scan_ms,"execution","executable",sig,decision_ms,
+                                     {"entry":sig.entry,"stop":sig.stop,"quote_source_ms":int(book['time'])})
             ready.append(sig)
         notifications=[]
         for sig,block_reason in select_pro_candidates(ready,peers,self.snapshots,self.cfg.pro_correlation_threshold):
             if block_reason:
                 reasons[block_reason]=reasons.get(block_reason,0)+1
+                self.journal.opportunity(cohort,sig.symbol,scan_ms,"selection",block_reason,sig,decision_ms)
                 continue
             tg_cohort=getattr(self.cfg,'pro_telegram_cohort','standard-pro-v2')
             notify=bool(getattr(self.cfg,'pro_telegram_enabled',False)
                         and tg_cohort in (cohort,'both') and not self.cfg.dry_run)
             sig.journal.update(shadow_only=True,notification_policy='pro-shadow-v1' if cohort==PRO_COHORT else 'pro-shadow-v2')
-            if not self.journal.record_pro_idea(cohort,sig,decision_ms,notify=notify):
+            if not self.journal.record_pro_idea(cohort,sig,decision_ms,notify=notify,scan_ms=scan_ms):
                 reasons['pro_setup_already_used']=reasons.get('pro_setup_already_used',0)+1
+                self.journal.opportunity(cohort,sig.symbol,scan_ms,"selection","pro_setup_already_used",sig,decision_ms)
                 continue
             if getattr(self.cfg,'pro_path_shadow_enabled',False):
                 self.journal.add_path_shadow(cohort,sig,decision_ms)
@@ -584,9 +600,12 @@ class Runner:
         assessed=eligible=recorded=0
         reasons={}
         ready=[]
+        scan_ms=now_ms//300000*300000
         for sym in symbols:
             snap=self.snapshots.get(sym)
             if not snap or sym not in self.exchange:
+                self.journal.opportunity(PRO_V2_COHORT,sym,scan_ms,"prefilter","missing_snapshot",
+                                         observed_ms=self.decision_now())
                 continue
             if '1h' not in snap and hasattr(self.client,'hourly_candles'):
                 try:
@@ -612,8 +631,13 @@ class Runner:
                                                 context_decision_ms=self.decision_now())
             except Exception as exc:
                 reasons['pro2_eval_error']=reasons.get('pro2_eval_error',0)+1
+                self.journal.opportunity(PRO_V2_COHORT,sym,scan_ms,"prefilter","selector_error",
+                                         observed_ms=self.decision_now(),details={"error_kind":type(exc).__name__})
                 log.warning('pro_v2_eval_failed symbol=%s kind=%s',sym,type(exc).__name__)
                 continue
+            if prefilter:
+                self.journal.opportunity(PRO_V2_COHORT,sym,scan_ms,"prefilter","selector_prefilter",
+                                         observed_ms=self.decision_now(),details={"reasons":list(prefilter)})
             for reason in prefilter:
                 reasons[reason]=reasons.get(reason,0)+1
             for sig in signals:
@@ -621,15 +645,19 @@ class Runner:
                 for name,passed in sig.checks.items():
                     if not passed:
                         reasons[name]=reasons.get(name,0)+1
+                self.journal.opportunity(PRO_V2_COHORT,sym,scan_ms,"assessment",
+                    "eligible" if sig.eligible else "checks_failed",sig,self.decision_now())
                 if not sig.eligible:
                     continue
                 eligible+=1
                 stop_cd=getattr(self.cfg,'pro_stop_cooldown_minutes',75)
                 if not self.journal.stop_cooldown_ok(PRO_V2_COHORT,sym,sig.side,stop_cd,now_ms):
                     reasons['pro2_stop_cooldown']=reasons.get('pro2_stop_cooldown',0)+1
+                    self.journal.opportunity(PRO_V2_COHORT,sym,scan_ms,"selection","pro2_stop_cooldown",
+                                             sig,self.decision_now())
                     continue
                 ready.append(sig)
-        batch=(PRO_V2_COHORT,ready,pro_v2_peers,reasons,assessed,eligible)
+        batch=(PRO_V2_COHORT,ready,pro_v2_peers,reasons,assessed,eligible,scan_ms)
         if collect_only:
             return batch
         self.finalize_pro_batches([batch])
