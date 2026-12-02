@@ -156,6 +156,49 @@ class PostgresForward(unittest.TestCase):
         r2.storage.conn.commit()
         self.assertEqual(count,1)
 
+    def test_pro_claim_outcome_intent_roll_back_together(self):
+        c=self.storage(); j=Journal(c.conn)
+        s=signal(); prepare(s,snap()['book'],NOW,settings())
+        cohort="standard-pro-v2"
+        c.conn.execute("ALTER TABLE scalp_shadow_outcomes ADD CONSTRAINT reject_pro_test CHECK (cohort<>'standard-pro-v2')")
+        c.conn.commit()
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            j.record_pro_idea(cohort,s,NOW,notify=True)
+        self.assertEqual(c.conn.execute("SELECT count(*) FROM scalp_setup_claims WHERE cohort=%s",(cohort,)).fetchone()[0],0)
+        self.assertEqual(c.conn.execute("SELECT count(*) FROM scalp_shadow_outcomes WHERE cohort=%s",(cohort,)).fetchone()[0],0)
+        c.conn.execute("ALTER TABLE scalp_shadow_outcomes DROP CONSTRAINT reject_pro_test")
+        c.conn.commit()
+        self.assertTrue(j.record_pro_idea(cohort,s,NOW,notify=True))
+        c2=self.storage(); j2=Journal(c2.conn)
+        self.assertFalse(j2.record_pro_idea(cohort,s,NOW,notify=True))
+        self.assertTrue(j2.pro_notification_transition(cohort,s,"attempting",NOW+1000))
+        self.assertFalse(j.pro_notification_transition(cohort,s,"attempting",NOW+2000))
+        self.assertTrue(j2.pro_notification_transition(cohort,s,"uncertain",NOW+16000))
+        self.assertFalse(j.pro_notification_transition(cohort,s,"sent",NOW+17000))
+        t=j.active(cohort)[0]
+        self.assertEqual(t["journal_json"]["notification_delivery"],"uncertain")
+        self.assertNotIn("telegram_ack_ms",t["journal_json"])
+        self.assertEqual(t["sent_at_ms"],NOW)
+
+    def test_concurrent_pro_recording_and_ack(self):
+        from concurrent.futures import ThreadPoolExecutor
+        c1=self.storage(); j1=Journal(c1.conn)
+        c2=self.storage(); j2=Journal(c2.conn)
+        s=signal(); prepare(s,snap()['book'],NOW,settings())
+        cohort="standard-pro-v2"
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures=[pool.submit(j.record_pro_idea,cohort,s,NOW,True) for j in (j1,j2)]
+            self.assertEqual(sorted(f.result(timeout=10) for f in futures),[False,True])
+        self.assertTrue(j1.pro_notification_transition(cohort,s,"attempting",NOW+1000))
+        self.assertTrue(j2.pro_notification_transition(cohort,s,"sent",NOW+3000))
+        rows=j1.active(cohort)
+        self.assertEqual(len(rows),1)
+        p=rows[0]["journal_json"]
+        self.assertEqual(p["telegram_ack_ms"],NOW+3000)
+        self.assertEqual(p["manual_latency_origin_ms"],NOW+3000)
+        self.assertEqual(p["paired_latency_origin_ms"],NOW)
+        self.assertEqual(p["notification_delivery"],"sent")
+
     def test_silent_record_failure_rolls_back_setup_claim(self):
         c=self.storage(); j=Journal(c.conn)
         s=signal(); prepare(s,snap()['book'],NOW,settings())
