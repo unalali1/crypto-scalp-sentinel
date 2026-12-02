@@ -90,6 +90,25 @@ class ExecutionPathTests(unittest.TestCase):
         self.assertEqual(p["mae_r_high"],0)
         self.assertAlmostEqual(p["net_r_low"],p["net_r_high"])
 
+    def test_journal_funding_waits_for_published_expected_payment(self):
+        from scalp_sentinel.journal import funding
+        from unittest.mock import Mock
+        t=versioned()
+        t["journal_json"]["funding_expected_times"]=[2*MINUTE]
+        t=advance_trade(t,[bar(1,100.5,101.2,100.05,101.1),bar(2,96,96.2,95.8,96.1)])
+        client=Mock()
+        client.get.return_value=[]
+        funding(t,client,4*MINUTE)
+        self.assertFalse(t["journal_json"]["costs_complete"])
+        self.assertEqual(t["journal_json"]["funding_pending_reason"],"expected_payment_not_published")
+        client.get.return_value=[dict(fundingTime=2*MINUTE,fundingRate=".001",markPrice="NaN")]
+        funding(t,client,4*MINUTE)
+        self.assertFalse(t["journal_json"]["costs_complete"])
+        client.get.return_value=[dict(fundingTime=2*MINUTE,fundingRate=".001",markPrice="96")]
+        funding(t,client,4*MINUTE)
+        self.assertTrue(t["journal_json"]["costs_complete"])
+        self.assertNotIn("funding_pending_reason",t["journal_json"])
+
     def test_funding_missing_expected_does_not_settle(self):
         t=versioned()
         t["journal_json"]["funding_expected_times"]=[2*MINUTE]
