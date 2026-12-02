@@ -158,6 +158,9 @@ class Journal:
                 zone_high DOUBLE PRECISION NOT NULL, atr1h DOUBLE PRECISION NOT NULL,
                 armed BOOLEAN NOT NULL DEFAULT TRUE, last_alert_ms BIGINT,
                 updated_ms BIGINT NOT NULL, PRIMARY KEY(symbol,zone_key))""")
+            conn.execute("ALTER TABLE scalp_price_zone_state ADD COLUMN IF NOT EXISTS rearm_count INTEGER NOT NULL DEFAULT 0")
+            conn.execute("ALTER TABLE scalp_price_zone_state ADD COLUMN IF NOT EXISTS observation_count BIGINT NOT NULL DEFAULT 0")
+            conn.execute("ALTER TABLE scalp_price_zone_alerts ADD COLUMN IF NOT EXISTS context_details JSONB NOT NULL DEFAULT '{}'::jsonb")
             conn.commit()
 
     def record_arrivals(self,cohort,observed_ms,arrivals):
@@ -246,8 +249,14 @@ class Journal:
         for zone in zones:
             key=(symbol,zone["zone_id"])
             state=self.memory_price_zone_state.get(key,{"armed":True,"last_alert_ms":None})
-            if not state["armed"] and max(0.0,zone["low"]-price,price-zone["high"]) > 0.5*zone["atr1h"]:
+            if now_ms<=state.get("updated_ms",-1):
+                continue
+            threshold=(max(1.2*zone["atr1h"],.008*(zone["low"]+zone["high"])/2)
+                       if zone.get("hysteresis_version")=="htf-v2" else .5*zone["atr1h"])
+            if not state["armed"] and max(0.0,zone["low"]-price,price-zone["high"]) > threshold:
                 state["armed"]=True
+                state["rearm_count"]=state.get("rearm_count",0)+1
+            state["observation_count"]=state.get("observation_count",0)+1
             state.update({"low":zone["low"],"high":zone["high"],"atr1h":zone["atr1h"],"updated_ms":now_ms})
             self.memory_price_zone_state[key]=state
         if self.conn is None or not zones:
@@ -256,21 +265,35 @@ class Journal:
         # A disarmed zone rearms only after price has moved beyond half its
         # current ATR, preserving the previous alert suppression rule.
         rows={z["zone_id"]:{"zone_key":z["zone_id"],"zone_low":z["low"],
-              "zone_high":z["high"],"atr1h":z["atr1h"]} for z in zones}
+              "zone_high":z["high"],"atr1h":z["atr1h"],
+              "htf":z.get("hysteresis_version")=="htf-v2"} for z in zones}
         self.conn.execute("""INSERT INTO scalp_price_zone_state
-            (symbol,zone_key,zone_low,zone_high,atr1h,updated_ms)
-            SELECT %s,z.zone_key,z.zone_low,z.zone_high,z.atr1h,%s
+            (symbol,zone_key,zone_low,zone_high,atr1h,updated_ms,observation_count)
+            SELECT %s,z.zone_key,z.zone_low,z.zone_high,z.atr1h,%s,1
             FROM jsonb_to_recordset(%s::jsonb) AS z(
                 zone_key TEXT,zone_low DOUBLE PRECISION,
-                zone_high DOUBLE PRECISION,atr1h DOUBLE PRECISION)
+                zone_high DOUBLE PRECISION,atr1h DOUBLE PRECISION,htf BOOLEAN)
             WHERE TRUE
             ON CONFLICT(symbol,zone_key) DO UPDATE SET
                 zone_low=excluded.zone_low,zone_high=excluded.zone_high,
                 atr1h=excluded.atr1h,updated_ms=excluded.updated_ms,
+                observation_count=scalp_price_zone_state.observation_count+1,
+                rearm_count=scalp_price_zone_state.rearm_count+CASE
+                    WHEN NOT scalp_price_zone_state.armed AND
+                    GREATEST(0.0,excluded.zone_low-%s,%s-excluded.zone_high)>
+                    CASE WHEN EXISTS (SELECT 1 FROM jsonb_to_recordset(%s::jsonb)
+                        AS z(zone_key TEXT,htf BOOLEAN) WHERE z.zone_key=excluded.zone_key AND z.htf)
+                    THEN GREATEST(1.2*excluded.atr1h,.008*(excluded.zone_low+excluded.zone_high)/2)
+                    ELSE .5*excluded.atr1h END THEN 1 ELSE 0 END,
                 armed=scalp_price_zone_state.armed OR
-                    GREATEST(0.0,excluded.zone_low-%s,%s-excluded.zone_high)
-                    > 0.5*excluded.atr1h""",
-            (symbol,now_ms,json.dumps(list(rows.values())),price,price))
+                    GREATEST(0.0,excluded.zone_low-%s,%s-excluded.zone_high)>
+                    CASE WHEN EXISTS (SELECT 1 FROM jsonb_to_recordset(%s::jsonb)
+                        AS z(zone_key TEXT,htf BOOLEAN) WHERE z.zone_key=excluded.zone_key AND z.htf)
+                    THEN GREATEST(1.2*excluded.atr1h,.008*(excluded.zone_low+excluded.zone_high)/2)
+                    ELSE .5*excluded.atr1h END
+                WHERE excluded.updated_ms>scalp_price_zone_state.updated_ms""",
+            (symbol,now_ms,json.dumps(list(rows.values())),price,price,json.dumps(list(rows.values())),
+             price,price,json.dumps(list(rows.values()))))
         self.conn.commit()
 
     def claim_price_zone(self,alert,now_ms):
@@ -300,10 +323,13 @@ class Journal:
             return False
         event_id=f"{symbol}:{zone_key}:{now_ms}"
         alert_type=alert.get("alert_type","immediate")
+        details={k:alert[k] for k in ("zone_key","timeframe","side","confirmation_ms",
+                    "pivot_ts","context_version","price","distance","distance_pct","atr1h","indicators","role")
+                 if k in alert}
         row=self.conn.execute("""INSERT INTO scalp_price_zone_alerts
-            (alert_id,symbol,zone_low,zone_high,detected_ms,alert_type)
-            VALUES (%s,%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING alert_id""",
-            (event_id,symbol,alert["low"],alert["high"],now_ms,alert_type)).fetchone()
+            (alert_id,symbol,zone_low,zone_high,detected_ms,alert_type,context_details)
+            VALUES (%s,%s,%s,%s,%s,%s,%s::jsonb) ON CONFLICT DO NOTHING RETURNING alert_id""",
+            (event_id,symbol,alert["low"],alert["high"],now_ms,alert_type,json.dumps(details))).fetchone()
         if row is None:
             self.conn.commit()
             return False
