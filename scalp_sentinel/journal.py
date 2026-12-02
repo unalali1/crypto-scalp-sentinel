@@ -503,6 +503,10 @@ class Journal:
                 break
             try:
                 t=catch_up(t,client,now_ms)
+                # Price progress must survive a funding endpoint failure.
+                self.conn.execute("UPDATE scalp_shadow_outcomes SET trade=%s::jsonb,status=%s WHERE cohort=%s AND setup_id=%s",
+                                  (json.dumps(t),t["status"],cohort,setup))
+                self.conn.commit()
                 funding(t,client,now_ms)
                 self.conn.execute("UPDATE scalp_shadow_outcomes SET trade=%s::jsonb,status=%s WHERE cohort=%s AND setup_id=%s",
                                   (json.dumps(t),t["status"],cohort,setup))
