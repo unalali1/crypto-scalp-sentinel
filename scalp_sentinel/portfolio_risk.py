@@ -52,9 +52,12 @@ def risk_report(cohorts,snapshots,asof_ms,threshold=.75):
                 exposure_low=low,exposure_upper_including_pending=high,
                 tracking_lag_ms=max(0,asof_ms-t.get("last_checked_ms",t.get("sent_at_ms",asof_ms))),
                 has_data_gap=p.get("tracking_gap_ms") is not None))
+        # Pair each distinct symbol/side combination once, cap output.
         pairs=[]
-        for i,x in enumerate(rows):
-            for y in rows[i+1:]:
+        unique=list({(r["symbol"],r["side"]):r for r in rows}.values())
+        pair_input=unique[:100]
+        for i,x in enumerate(pair_input):
+            for y in pair_input[i+1:]:
                 if x["symbol"]==y["symbol"]:
                     corr=1.0
                 else:
@@ -69,6 +72,7 @@ def risk_report(cohorts,snapshots,asof_ms,threshold=.75):
             short_unit_upper=sum(r["exposure_upper_including_pending"] for r in rows if r["side"]=="SHORT"),
             max_tracking_lag_ms=max((r["tracking_lag_ms"] for r in rows),default=0),
             gap_count=sum(r["has_data_gap"] for r in rows),
+            correlation_pair_scope="unique_symbol_side",correlation_input_truncated=len(unique)>len(pair_input),
             correlation_pairs=pairs,unknown_pairs=sum(p["risk_flag"]=="unknown" for p in pairs),
             high_pairs=sum(p["risk_flag"]=="high" for p in pairs),positions=rows)
     return dict(asof_ms=asof_ms,cohorts=result,
