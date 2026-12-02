@@ -172,6 +172,16 @@ class BinanceClient:
                     "funding_rate": funding,
                     "premium_bps": (mark - index) / index * 10_000,
                 }
+                # Never infer an eight-hour schedule or substitute local time
+                # for the source's observed timestamp.
+                try:
+                    observed=int(row["time"])
+                    next_payment=int(row["nextFundingTime"])
+                except (KeyError,TypeError,ValueError,OverflowError):
+                    continue
+                if 0<observed<next_payment and observed<=now_ms+2000:
+                    out[sym].update(premium_observed_ms=observed,
+                                    next_funding_time_ms=next_payment)
         return out
 
     def context_candles(self, symbol, timeframe, now_ms):
