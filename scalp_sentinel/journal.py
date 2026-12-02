@@ -324,7 +324,8 @@ class Journal:
         event_id=f"{symbol}:{zone_key}:{now_ms}"
         alert_type=alert.get("alert_type","immediate")
         details={k:alert[k] for k in ("zone_key","timeframe","side","confirmation_ms",
-                    "pivot_ts","context_version","price","distance","distance_pct","atr1h","indicators","role")
+                    "pivot_ts","context_version","price","distance","distance_pct","atr1h","indicators","role",
+                    "structural_sources","structural_history_complete")
                  if k in alert}
         row=self.conn.execute("""INSERT INTO scalp_price_zone_alerts
             (alert_id,symbol,zone_low,zone_high,detected_ms,alert_type,context_details)
