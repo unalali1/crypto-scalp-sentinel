@@ -523,7 +523,14 @@ class Runner:
                 self.journal.opportunity(cohort,sig.symbol,scan_ms,"execution",reason,sig,decision_ms)
                 continue
             snap['book']=book
+            family={"pro-sfp-reclaim":"SFP","pro-sfp-v2":"SFP",
+                    "pro-vcp-trend":"VCP","pro-vcp-v2":"VCP"}.get(sig.strategy_version)
+            # Pair like-for-like setups from the same closed trigger and
+            # common quote. Unknown strategies retain their own setup ID.
+            pair_id=(f"{sig.symbol}:{sig.side}:{family}:{sig.snapshot_ts}"
+                     if family else sig.setup_id)
             sig.journal.update(common_decision_ms=decision_ms,
+                               paired_opportunity_id=pair_id,
                                quote_source_ms=int(book['time']),
                                quote_age_upper_ms=quote_bounds[1]-int(book['time']))
             if cohort==PRO_COHORT:
