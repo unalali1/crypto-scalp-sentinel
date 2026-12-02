@@ -453,9 +453,13 @@ class Journal:
         strategy=signal.strategy_version if signal is not None else None
         payload=dict(details or {})
         if signal is not None:
-            payload.update(checks=dict(signal.checks),eligible=bool(signal.eligible),
-                           selector_context_version=getattr(signal,"research",{}).get("selector_context_version","legacy"),
-                           decision_policy_version=getattr(signal,"journal",{}).get("decision_policy_version"))
+            policy=getattr(signal,"journal",{}) or {}
+            payload.update(checks=dict(getattr(signal,"checks",{})),
+                           eligible=bool(getattr(signal,"eligible",False)),
+                           paired_opportunity_id=policy.get("paired_opportunity_id") or policy.get("parent_setup") or signal.setup_id,
+                           execution_version=policy.get("execution_version","legacy"),
+                           selector_context_version=policy.get("selector_context_version",getattr(signal,"research",{}).get("selector_context_version","legacy")),
+                           decision_policy_version=policy.get("decision_policy_version","legacy"))
         stamp=scan_ms if observed_ms is None else observed_ms
         key=(cohort,identity,scan_ms,stage)
         if self.conn is None:
@@ -604,11 +608,13 @@ class Journal:
         trade=paper_trade(paired,now_ms)
         trade.update(cohort=cohort,strategy_version=cohort)
         key=(cohort,signal.setup_id)
+        scan_ms=now_ms//300000*300000
         if self.conn is None:
             if key in self.memory_setups:
                 return False
             self.memory_setups.add(key)
             self.memory_trades.append(trade)
+            self.opportunity(cohort,paired.symbol,scan_ms,"recorded","paper_recorded",paired,now_ms,{"notification_intent":"silent"})
             return True
         try:
             row=self.conn.execute("""INSERT INTO scalp_shadow_outcomes
@@ -616,6 +622,9 @@ class Journal:
                 VALUES (%s,%s,%s::jsonb,%s,%s)
                 ON CONFLICT DO NOTHING RETURNING setup_id""",
                 (cohort,signal.setup_id,json.dumps(trade),trade["status"],now_ms)).fetchone()
+            if row is not None:
+                self.opportunity(cohort,paired.symbol,scan_ms,"recorded","paper_recorded",paired,now_ms,
+                                 {"notification_intent":"silent"},commit=False)
             self.conn.commit()
             return row is not None
         except Exception:
