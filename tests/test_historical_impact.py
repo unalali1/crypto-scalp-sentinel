@@ -1,6 +1,6 @@
 import copy
 import unittest
-from scalp_sentinel.historical_impact import compare_trade,summarize_impact
+from scalp_sentinel.historical_impact import compare_trade,summarize_impact,compare_export
 from test_audit_p0_tracker import trade,bar
 
 
@@ -30,6 +30,13 @@ class HistoricalImpactTests(unittest.TestCase):
         self.assertAlmostEqual(result["corrected_net_r_low"],-1.1292)
         self.assertAlmostEqual(result["delta_net_r_low"],-1.598144)
         self.assertEqual(result["original_status"],"TP1_AMBIGUOUS_EXIT")
+
+    def test_offline_export_requires_explicit_funding_history_coverage(self):
+        row={"trade":original(),"bars":history(),"funding_events":[]}
+        result=compare_export([row])
+        self.assertEqual(result["unreconstructible_reasons"],{"funding_history_not_supplied":1})
+        row["funding_history_complete"]=True
+        self.assertEqual(compare_export([row])["comparable"],1)
 
     def test_history_ending_at_legacy_exit_is_not_a_completed_replay(self):
         r=compare_trade(original(),history()[:2],[])
