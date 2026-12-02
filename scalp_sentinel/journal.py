@@ -424,6 +424,24 @@ class Journal:
         self.conn.commit()
         return [r[0] for r in rows]
 
+    def risk_inputs(self,limit=1000):
+        """Bounded diagnostic snapshot, including independent experiment arms."""
+        from collections import defaultdict
+        grouped=defaultdict(list)
+        if self.conn is None:
+            rows=[(t.get("cohort","primary"),t) for t in self.memory_trades if t["status"] in ACTIVE]
+        else:
+            primary=self.conn.execute("SELECT symbol,side,journal_json,status,last_checked_ms,sent_at_ms FROM scalp_signal_outcomes WHERE status IN (%s,%s,%s) ORDER BY id LIMIT %s",(*ACTIVE,limit+1)).fetchall()
+            rows=[("primary",dict(symbol=s,side=d,journal_json=p,status=status,last_checked_ms=cursor,sent_at_ms=stamp))
+                  for s,d,p,status,cursor,stamp in primary]
+            rows+=self.conn.execute("""SELECT cohort,trade FROM scalp_shadow_outcomes
+                WHERE status IN (%s,%s,%s) ORDER BY cohort,sent_at_ms,setup_id LIMIT %s""",(*ACTIVE,limit+1)).fetchall()
+            self.conn.commit()
+        truncated=len(rows)>limit
+        for cohort,trade in rows[:limit]:
+            grouped[cohort].append(trade)
+        return grouped,truncated
+
     def cooldown(self, cohort, signal, minutes, now_ms):
         if self.conn is None:
             times=[t["sent_at_ms"] for t in self.memory_trades if t.get("cohort")==cohort
