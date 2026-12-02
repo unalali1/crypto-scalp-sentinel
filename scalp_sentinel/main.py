@@ -259,10 +259,12 @@ class Runner:
                 except Exception as exc:
                     log.warning("confluence_eval_failed symbol=%s kind=%s",sym,type(exc).__name__)
                 try:
-                    zones=detect_price_zones(sym,snap,tick)
+                    zones=detect_price_zones(sym,snap,tick,asof_ms=now_ms)
                     self.level_zones[sym]=zones
-                    if zones:
-                        self.journal.observe_price_zones(sym,zones,current_price(snap),now_ms)
+                    spot=fresh_context_price(snap,now_ms)
+                    if zones and spot is not None:
+                        if not self.cfg.dry_run:
+                            self.journal.observe_price_zones(sym,zones,spot,now_ms)
                         alert=nearby_zone_alert(sym,snap,zones,tick)
                         if alert:
                             level_alerts.append(alert)
