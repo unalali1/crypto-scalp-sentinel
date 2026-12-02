@@ -4,7 +4,7 @@ import json
 import logging
 import time
 from copy import deepcopy
-from .tracker import ACTIVE, MINUTE, advance_trade, COLUMNS, _persist
+from .tracker import ACTIVE, MINUTE, advance_trade, COLUMNS, _persist, bounded_agg_loader
 from .performance import settle_funding
 
 log=logging.getLogger("sentinel.journal")
@@ -20,7 +20,7 @@ def paper_trade(signal, now_ms):
         journal_json=dict(signal.journal))
 
 
-def catch_up(trade, client, now_ms):
+def catch_up(trade, client, now_ms, agg_loader=None):
     last=((now_ms-2000)//MINUTE-1)*MINUTE
     for _ in range(2):
         start=trade["last_checked_ms"]+MINUTE
@@ -32,7 +32,7 @@ def catch_up(trade, client, now_ms):
         bars=[b for b in bars if start<=int(b[0])<=end]
         if not bars:
             break
-        trade=advance_trade(trade,bars)
+        trade=advance_trade(trade,bars,agg_loader=agg_loader)
     return trade
 
 
@@ -498,11 +498,12 @@ class Journal:
             ORDER BY sent_at_ms LIMIT 200""",ACTIVE).fetchall()
         self.conn.commit()
         deadline=time.monotonic()+budget_seconds
+        agg_loader=bounded_agg_loader(client,deadline)
         for cohort,setup,t in rows:
             if time.monotonic()>=deadline:
                 break
             try:
-                t=catch_up(t,client,now_ms)
+                t=catch_up(t,client,now_ms,agg_loader=agg_loader)
                 # Price progress must survive a funding endpoint failure.
                 self.conn.execute("UPDATE scalp_shadow_outcomes SET trade=%s::jsonb,status=%s WHERE cohort=%s AND setup_id=%s",
                                   (json.dumps(t),t["status"],cohort,setup))
