@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from scalp_sentinel.execution_paths import VERSION
+from scalp_sentinel.execution_paths import VERSION, verified_aggregate_prices
 from scalp_sentinel.tracker import advance_trade, MINUTE
 from scalp_sentinel.performance import settle_funding
 from test_audit_p0_tracker import trade, bar
@@ -48,6 +48,37 @@ class ExecutionPathTests(unittest.TestCase):
         self.assertAlmostEqual(p["net_r_low"],-1.1292)
         self.assertAlmostEqual(p["net_r_high"],.5214784)
         self.assertNotIn("TP2_HIT",{x["phase"] for x in p["execution_paths"]})
+
+    def test_verified_aggregates_resolve_order_and_incomplete_keeps_envelope(self):
+        minute=bar(1,100.5,101.2,100.05,101.1)+["4",119999,"0",4]
+        low_first=[100.5,100.05,101.2,101.1]
+        high_first=[100.5,101.2,100.05,101.1]
+        def rows(prices):
+            return [dict(a=20+i,f=100+i,l=100+i,T=60000+i*100,p=str(x),q="1")
+                    for i,x in enumerate(prices)]
+        gap=bar(2,96,96.2,95.8,96.1)
+        low=advance_trade(versioned(),[minute,gap],agg_loader=lambda sym,ts:rows(low_first))
+        self.assertAlmostEqual(low["journal_json"]["net_r_low"],-1.1292)
+        self.assertAlmostEqual(low["journal_json"]["net_r_high"],-1.1292)
+        high=advance_trade(versioned(),[minute,gap],agg_loader=lambda sym,ts:rows(high_first))
+        self.assertEqual(high["status"],"TP1_THEN_BREAKEVEN")
+        self.assertAlmostEqual(high["journal_json"]["net_r_low"],high["journal_json"]["net_r_high"])
+        self.assertGreater(high["journal_json"]["net_r_low"],0)
+        incomplete=advance_trade(versioned(),[minute,gap],agg_loader=lambda sym,ts:rows(low_first)[:-1])
+        self.assertAlmostEqual(incomplete["journal_json"]["net_r_low"],-1.1292)
+        self.assertGreater(incomplete["journal_json"]["net_r_high"],0)
+        self.assertGreater(incomplete["journal_json"]["agg_unresolved_minutes"],0)
+
+    def test_aggregate_validation_rejects_count_volume_ties_and_id_gaps(self):
+        minute=bar(1,100,101,100,101)+["2",119999,"0",2]
+        original=[dict(a=20,f=100,l=100,T=60000,p="100",q="1"),
+                  dict(a=21,f=101,l=101,T=60100,p="101",q="1")]
+        self.assertEqual(verified_aggregate_prices(minute,original),[100,101])
+        for key,value in (("T",60000),("f",102),("a",22),("q","2"),("p","102")):
+            modified=[dict(x) for x in original]
+            modified[1][key]=value
+            self.assertIsNone(verified_aggregate_prices(minute,modified))
+        self.assertIsNone(verified_aggregate_prices(minute,original*500))
 
     def test_timeout_excursions_singleton(self):
         t=versioned()
