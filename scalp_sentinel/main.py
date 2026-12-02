@@ -451,9 +451,10 @@ class Runner:
                           regime=(getattr(s,'journal',{}) or {}).get('regime'))
                      for s in sorted(ready,key=lambda s:-getattr(s,'quality_score',s.score))])
         from .portfolio_risk import risk_report
+        risk_inputs,risk_truncated=self.journal.risk_inputs()
         metrics["paper_portfolio_risk"]=risk_report(
-            {cohort:self.journal.active(cohort) for cohort in ("primary",SCORE_LOW_COHORT,PRO_COHORT,PRO_V2_COHORT)},
-            self.snapshots,now_ms,getattr(self.cfg,"pro_correlation_threshold",.75))
+            risk_inputs,self.snapshots,now_ms,getattr(self.cfg,"pro_correlation_threshold",.75))
+        metrics["paper_portfolio_risk"]["input_truncated"]=risk_truncated
         if hasattr(self.client,"budget"):
             metrics["api_budget"]=self.client.budget.snapshot()
         self.journal.record_standard_scan(bucket*300000,metrics)
