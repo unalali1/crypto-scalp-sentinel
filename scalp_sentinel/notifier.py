@@ -152,6 +152,10 @@ def format_pro_signal(s, tz):
     return "\n".join(lines)
 
 
+class TelegramRejected(RuntimeError):
+    """Explicit Telegram API rejection, as opposed to unknown delivery."""
+
+
 def send_telegram(token, chat_id, message):
     try:
         response = requests.post(
@@ -160,8 +164,12 @@ def send_telegram(token, chat_id, message):
             timeout=15,
         )
         data = response.json()
-        if response.status_code != 200 or not data.get("ok"):
-            raise RuntimeError(f"Telegram sendMessage failed: HTTP {response.status_code}")
+        if not isinstance(data,dict):
+            raise RuntimeError("Telegram malformed response")
+        if data.get("ok") is False and 400<=response.status_code<500 and response.status_code!=408:
+            raise TelegramRejected(f"Telegram rejected sendMessage: HTTP {response.status_code}")
+        if response.status_code != 200 or data.get("ok") is not True:
+            raise RuntimeError(f"Telegram sendMessage delivery unknown: HTTP {response.status_code}")
     except (requests.RequestException, ValueError):
         raise RuntimeError("Telegram connection failed") from None
 
