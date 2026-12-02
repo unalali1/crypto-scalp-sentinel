@@ -156,6 +156,26 @@ class PostgresForward(unittest.TestCase):
         r2.storage.conn.commit()
         self.assertEqual(count,1)
 
+    def test_opportunity_ledger_preserves_distinct_strategies_and_stages(self):
+        c=self.storage(); j=Journal(c.conn)
+        a=signal(); b=copy.deepcopy(a)
+        b.strategy_version="breakout-retest"
+        b.setup_id=a.setup_id+":different"
+        for sig in (a,b):
+            prepare(sig,snap()['book'],NOW,settings())
+            j.opportunity("standard-pro-v2",sig.symbol,NOW,"assessment","eligible",sig,NOW)
+            j.opportunity("standard-pro-v2",sig.symbol,NOW,"execution","executable",sig,NOW+1)
+        j.opportunity("standard-pro-v2",a.symbol,NOW,"assessment","retry_must_not_overwrite",a,NOW+2)
+        j.opportunity("standard-pro-v2","MISSING",NOW,"prefilter","missing_snapshot")
+        self.assertTrue(j.record_pro_idea("standard-pro-v2",a,NOW,False,scan_ms=NOW))
+        self.assertFalse(j.record_pro_idea("standard-pro-v2",a,NOW,False,scan_ms=NOW))
+        records=c.conn.execute("SELECT opportunity_id,stage,reason,side FROM scalp_opportunity_events ORDER BY opportunity_id,stage").fetchall()
+        self.assertEqual(len(records),6)
+        self.assertEqual(sum(r[1]=="assessment" and r[2]=="eligible" for r in records),2)
+        self.assertEqual(sum(r[1]=="recorded" for r in records),1)
+        self.assertEqual([r[3] for r in records if r[1]=="prefilter"],[None])
+        c.conn.commit()
+
     def test_pro_claim_outcome_intent_roll_back_together(self):
         c=self.storage(); j=Journal(c.conn)
         s=signal(); prepare(s,snap()['book'],NOW,settings())
@@ -166,6 +186,7 @@ class PostgresForward(unittest.TestCase):
             j.record_pro_idea(cohort,s,NOW,notify=True)
         self.assertEqual(c.conn.execute("SELECT count(*) FROM scalp_setup_claims WHERE cohort=%s",(cohort,)).fetchone()[0],0)
         self.assertEqual(c.conn.execute("SELECT count(*) FROM scalp_shadow_outcomes WHERE cohort=%s",(cohort,)).fetchone()[0],0)
+        self.assertEqual(c.conn.execute("SELECT count(*) FROM scalp_opportunity_events WHERE cohort=%s",(cohort,)).fetchone()[0],0)
         c.conn.execute("ALTER TABLE scalp_shadow_outcomes DROP CONSTRAINT reject_pro_test")
         c.conn.commit()
         self.assertTrue(j.record_pro_idea(cohort,s,NOW,notify=True))
