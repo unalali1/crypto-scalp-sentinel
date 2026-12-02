@@ -102,3 +102,38 @@ def summarize_impact(rows):
                 corrected_total_low_r=sum(r["corrected_comparison_r"] for r in comparable),
                 delta_total_low_r=sum(r["delta_net_r_low"] for r in comparable),
                 rows=rows)
+
+
+def compare_export(records):
+    """Compare caller-supplied offline evidence, never fetch or change production."""
+    if not isinstance(records,list) or len(records)>1000:
+        raise ValueError("expected at most 1000 exported records")
+    result=[]
+    for row in records:
+        if not isinstance(row,dict) or not isinstance(row.get("trade"),dict):
+            raise ValueError("each record must contain an original trade object")
+        bars=row.get("bars")
+        if bars is not None and (not isinstance(bars,list) or len(bars)>10080):
+            raise ValueError("expected at most seven days of closed minute bars per record")
+        # No claim of zero funding without explicitly supplied covered history.
+        events=row.get("funding_events") if row.get("funding_history_complete") is True else None
+        result.append(compare_trade(row["trade"],bars,events))
+    return summarize_impact(result)
+
+
+def main():
+    import argparse
+    import json
+    from pathlib import Path
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("export",help="Local JSON evidence export; read-only")
+    args=parser.parse_args()
+    path=Path(args.export)
+    if path.stat().st_size>100_000_000:
+        parser.error("export exceeds 100 MB")
+    report=compare_export(json.loads(path.read_text(encoding="utf-8")))
+    print(json.dumps(report,ensure_ascii=False,allow_nan=False,indent=2))
+
+
+if __name__=="__main__":
+    main()
