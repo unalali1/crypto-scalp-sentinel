@@ -1,0 +1,192 @@
+"""Finite-state OHLC envelope for new passive paper execution policies.
+
+An OHLC bar constrains extrema and close, not the order of level visits.
+Explore the finite graph of relevant price landmarks, allowing repeated
+visits. Equal states are deduplicated; completed paths survive restarts.
+This is a price-path model, not an assertion of exchange queue fills.
+"""
+from collections import deque
+from dataclasses import dataclass, asdict, replace
+from decimal import Decimal
+from math import isfinite
+
+VERSION = "paper-path-v3"
+MINUTE = 60000
+ACTIVE_PHASES = ("AWAITING_ENTRY", "OPEN", "TP1_HIT")
+
+
+@dataclass(frozen=True)
+class Path:
+    phase: str = "AWAITING_ENTRY"
+    filled: int | None = None
+    tp1: int | None = None
+    exit_time: int | None = None
+    exit_price: float | None = None
+    mfe: float = 0.0
+    mae: float = 0.0
+
+
+def _excursion(p, x, entry):
+    if p.phase not in ("OPEN", "TP1_HIT"):
+        return p
+    return replace(p, mfe=max(p.mfe,x-entry), mae=max(p.mae,entry-x))
+
+
+def _event(p, x, ts, entry, stop, tp1, tp2, be, penetrate, sign,
+           deadline, hold, invalidate, opening=False):
+    """x and all levels are direction-normalized; exits store actual prices."""
+    if p.phase not in ACTIVE_PHASES:
+        return p
+    if p.phase == "AWAITING_ENTRY":
+        if ts+MINUTE > deadline:
+            return replace(p, phase="NO_ENTRY", exit_time=ts)
+        if invalidate and x >= tp1:
+            return replace(p, phase="INVALIDATED", exit_time=ts)
+        if x > penetrate:
+            return p
+        p = replace(p, phase="OPEN", filled=ts)
+    p = _excursion(p,x,entry)
+    if opening and ts >= p.filled+hold:
+        return replace(p, phase="TP1_TIMEOUT" if p.tp1 is not None else "TIMEOUT",
+                       exit_time=ts, exit_price=sign*x)
+    if p.phase == "OPEN":
+        if x <= stop:
+            return replace(p, phase="STOPPED", exit_time=ts,
+                           exit_price=sign*(x if opening else stop))
+        if x >= tp1:
+            p = replace(p, phase="TP1_HIT", tp1=ts)
+    if p.phase == "TP1_HIT":
+        if x >= tp2:
+            return replace(p, phase="TP2_HIT", exit_time=ts, exit_price=sign*tp2)
+        if x <= be:
+            return replace(p, phase="TP1_THEN_BREAKEVEN", exit_time=ts,
+                           exit_price=sign*(x if opening else be))
+    return p
+
+
+def _bar_paths(p, candle, trade, policy):
+    ts = int(candle[0])
+    o,h,l,c = map(float,candle[1:5])
+    if not all(isfinite(x) and x>0 for x in (o,h,l,c)) or not l<=min(o,c)<=max(o,c)<=h:
+        raise ValueError("invalid 1m OHLC")
+    if p.phase not in ACTIVE_PHASES:
+        return {p}
+    sign = -1 if trade["side"] == "SHORT" else 1
+    entry,stop,tp1,tp2 = (sign*trade[k] for k in ("entry_price","stop_price","tp1_price","tp2_price"))
+    be = sign*policy.get("be_stop_price",trade["entry_price"])
+    penetrate = float(Decimal(str(entry))-Decimal(str(policy.get("fill_penetration",0))))
+    deadline = min(trade["sent_at_ms"]+policy.get("entry_window_ms",3600000),
+                   policy.get("expires_at_ms",trade["sent_at_ms"]+policy.get("entry_window_ms",3600000)))
+    hold = policy.get("max_hold_ms",86400000)
+    if p.phase == "AWAITING_ENTRY" and ts < trade["sent_at_ms"]+policy.get("fill_delay_ms",0):
+        return {replace(p,phase="NO_ENTRY",exit_time=ts) if ts+MINUTE>deadline else p}
+    o,c = sign*o,sign*c
+    lo,hi = sorted((sign*l,sign*h))
+    levels = sorted({lo,hi,o,c,*(x for x in (entry,stop,tp1,tp2,be,penetrate) if lo<=x<=hi)})
+    def event(path,x,opening=False):
+        return _event(path,x,ts,entry,stop,tp1,tp2,be,penetrate,sign,deadline,hold,
+                      policy.get("invalidate_target_before_entry",False),opening)
+    start=levels.index(o)
+    first=event(p,o,True)
+    if first.phase not in ACTIVE_PHASES:
+        return {first}
+    initial=(start,o==lo,o==hi,first)
+    seen={initial}
+    todo=deque([initial])
+    results=set()
+    while todo:
+        i,hit_lo,hit_hi,path=todo.popleft()
+        if path.phase not in ACTIVE_PHASES:
+            # Remaining OHLC extrema/close can occur after exposure ends.
+            results.add(path)
+            continue
+        if levels[i]==c and hit_lo and hit_hi:
+            results.add(path)
+        for j in (i-1,i+1):
+            if 0<=j<len(levels):
+                x=levels[j]
+                state=(j,hit_lo or x==lo,hit_hi or x==hi,event(path,x))
+                if state not in seen:
+                    seen.add(state)
+                    todo.append(state)
+    if not results:
+        raise ValueError("no feasible OHLC path")
+    return results
+
+
+def path_economics(trade, path):
+    p=trade["journal_json"]
+    if path.filled is None:
+        return 0.0,0.0,0.0
+    entry=trade["entry_price"]
+    risk=abs(entry-trade["stop_price"])
+    sign=-1 if trade["side"]=="SHORT" else 1
+    f=p.get("tp1_fraction",.5) if path.tp1 is not None else 0
+    notional=f*trade["tp1_price"]+(1-f)*path.exit_price
+    gross=sign*(notional-entry)/risk
+    cost=(entry*p["fee_bps"]+notional*(p["fee_bps"]+p["exit_friction_bps"]))/10000/risk
+    return gross,cost,gross-cost
+
+
+def advance_paths(trade,candles):
+    trade=dict(trade)
+    p=trade["journal_json"]=dict(trade.get("journal_json") or {})
+    if p.get("execution_version")!=VERSION or p.get("entry_mode")!="passive_limit":
+        raise ValueError("path engine requires versioned passive policy")
+    if p.get("execution_paths"):
+        paths={Path(**x) for x in p["execution_paths"]}
+    elif trade["status"]=="AWAITING_ENTRY":
+        paths={Path()}
+    elif trade["status"] in ("OPEN","TP1_HIT"):
+        risk=abs(trade["entry_price"]-trade["stop_price"])
+        paths={Path(trade["status"],trade["filled_at_ms"],trade.get("tp1_at_ms"),
+                    mfe=p.get("mfe_r",0)*risk,mae=p.get("mae_r",0)*risk)}
+    else:
+        return trade
+    for bar in candles:
+        ts=int(bar[0])
+        if ts!=trade["last_checked_ms"]+MINUTE:
+            raise ValueError("noncontiguous 1m candles")
+        paths={q for path in paths for q in _bar_paths(path,bar,trade,p)}
+        trade["last_checked_ms"]=ts
+        if all(x.phase not in ACTIVE_PHASES for x in paths):
+            break
+    ordered=sorted(paths,key=lambda x:repr(x))
+    p["execution_paths"]=[asdict(x) for x in ordered]
+    active={x.phase for x in paths if x.phase in ACTIVE_PHASES}
+    phases={x.phase for x in paths}
+    filled=[x.filled for x in paths if x.filled is not None]
+    tp=[x.tp1 for x in paths if x.tp1 is not None]
+    p["fill_certain"]=len(filled)==len(paths)
+    trade["filled_at_ms"]=min(filled) if filled else None
+    trade["tp1_at_ms"]=min(tp) if len(tp)==len(paths) else None
+    risk=abs(trade["entry_price"]-trade["stop_price"])
+    exposures=[x for x in paths if x.filled is not None]
+    if exposures:
+        for name in ("mfe","mae"):
+            values=[getattr(x,name)/risk for x in exposures]
+            p[name+"_r_low"]=min(values)
+            p[name+"_r_high"]=max(values)
+            p[name+"_r"]=min(values)
+    if active:
+        trade["status"]=next(x for x in ("OPEN","TP1_HIT","AWAITING_ENTRY") if x in active)
+        trade["finished_at_ms"]=None
+        p.update(net_r_low=None,net_r_high=None,costs_complete=False)
+        return trade
+    if len(phases)==1:
+        trade["status"]=next(iter(phases))
+    elif not p["fill_certain"]:
+        trade["status"]="AMBIGUOUS_ENTRY"
+    elif len(tp)==len(paths):
+        trade["status"]="TP1_AMBIGUOUS_EXIT"
+    else:
+        trade["status"]="AMBIGUOUS_EXIT"
+    trade["finished_at_ms"]=max(x.exit_time for x in paths if x.exit_time is not None)
+    trade["tp2_at_ms"]=min(x.exit_time for x in paths) if phases=={"TP2_HIT"} else None
+    trade["stop_at_ms"]=min(x.exit_time for x in paths) if phases in ({"STOPPED"},{"TP1_THEN_BREAKEVEN"}) else None
+    vals=[path_economics(trade,x) for x in paths]
+    p.update(gross_r_low=min(x[0] for x in vals),gross_r_high=max(x[0] for x in vals),
+             execution_cost_r=min(x[1] for x in vals),execution_cost_r_high=max(x[1] for x in vals),
+             net_r_low=min(x[2] for x in vals),net_r_high=max(x[2] for x in vals),
+             costs_complete=not filled)
+    return trade
