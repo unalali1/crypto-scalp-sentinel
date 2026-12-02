@@ -156,6 +156,36 @@ class PostgresForward(unittest.TestCase):
         r2.storage.conn.commit()
         self.assertEqual(count,1)
 
+    def test_htf_zone_rearm_persists_across_restart_and_ignores_old_observation(self):
+        from scalp_sentinel.confluence import observable_zones
+        from scalp_sentinel.forward_report import confluence_diagnostics
+        c=self.storage(); j=Journal(c.conn)
+        zone=dict(alert_id="TEST:4h:LONG:1",symbol="TEST",timeframe="4h",side="LONG",
+                  zone_low=99,zone_high=101,atr=2,indicators=["RSI","MACD"],
+                  confirmation_ms=NOW-1000,context_version="closed-pivot-v2")
+        z=observable_zones([zone])[0]
+        alert=dict(z,price=100,distance=0,distance_pct=0,alert_type="htf-proximity",
+                   structural_sources=["4H Fib 0.618"])
+        j.observe_price_zones("TEST",[z],100,NOW)
+        self.assertTrue(j.claim_price_zone(alert,NOW))
+        j.price_zone_delivery(alert,"sent")
+        c2=self.storage(); j2=Journal(c2.conn)
+        j2.observe_price_zones("TEST",[z],102,NOW+31*60000)
+        self.assertFalse(j2.claim_price_zone(dict(alert),NOW+31*60000))
+        j2.observe_price_zones("TEST",[z],105,NOW+30*60000) # older sample
+        self.assertFalse(j2.claim_price_zone(dict(alert),NOW+32*60000))
+        j2.observe_price_zones("TEST",[z],105,NOW+33*60000)
+        j2.observe_price_zones("TEST",[z],100,NOW+34*60000)
+        second=dict(alert)
+        self.assertTrue(j2.claim_price_zone(second,NOW+34*60000))
+        j2.price_zone_delivery(second,"sent")
+        report=confluence_diagnostics(c2.conn,NOW,NOW+35*60000)
+        self.assertEqual(report["cumulative_state"]["rearms"],1)
+        self.assertEqual(report["cumulative_state"]["observations"],4)
+        self.assertEqual(report["groups"][0]["alerts"],2)
+        self.assertEqual(report["groups"][0]["structural_overlap"],2)
+        c2.conn.commit()
+
     def test_experiment_group_atomic_rollback_and_idempotency(self):
         from scalp_sentinel.pro_experiments import vcp_arms,VCP_PREFIX
         from test_pro_experiments import signal as experiment_signal
