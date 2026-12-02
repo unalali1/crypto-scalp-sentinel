@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeout
-from .binance_client import BinanceClient, BinanceError, DataPending
+from .binance_client import BinanceClient, BinanceError, DataPending, RateLimited
 from .config import Config
 from .engine import evaluate, prefilter_rejections
 from .execution import prepare, final_pro_checks
@@ -402,6 +402,10 @@ class Runner:
             self.journal.record_standard_scan(bucket*300000,dict(symbols=len(symbols),assessed=assessed,
                 eligible=eligible,delivered=0,failed=len(failures),reasons=reasons,
                 duration_ms=int((time.monotonic()-started)*1000),decisions=[],ranking=[]))
+            if getattr(self.client,"_blocked_until",0)>time.monotonic():
+                raise RateLimited("exchange_rate_limit_cooldown")
+            if hasattr(self.client,"budget") and self.client.budget.snapshot()["weight_last_60s"]>=self.client.budget.limit-40:
+                raise RateLimited("local_request_budget")
             raise RuntimeError('all_standard_snapshots_failed')
         # Quote validation/cost scoring is done for the entire collected set.
         # No candidate is sent during asynchronous arrival processing.
@@ -1071,6 +1075,12 @@ def main():
             try:
                 runner.tick()
                 failures=0
+            except RateLimited as exc:
+                # A restart would erase the exchange cooldown and worsen the ban.
+                failures=0
+                log.warning('tick_deferred_rate_limit reason=%s',str(exc))
+                if not cfg.continuous:
+                    raise
             except Exception as exc:
                 failures+=1
                 log.error('tick_failed kind=%s consecutive=%d',type(exc).__name__,failures)
