@@ -13,7 +13,7 @@ from .engine import evaluate, prefilter_rejections
 from .execution import prepare, final_pro_checks
 from .exchange_clock import ExchangeClock
 from .journal import Journal, SCORE_LOW_COHORT
-from .notifier import format_pro_signal, format_signal, send_telegram
+from .notifier import TelegramRejected, format_pro_signal, format_signal, send_telegram
 from .research import candidate_v3, correlated, regime, v2_shadow_variants
 from .confluence import (detect_confluences, format_confluence_digest,
                          format_confluence_proximity_digest, nearby_confluence_alerts)
@@ -524,16 +524,17 @@ class Runner:
             if block_reason:
                 reasons[block_reason]=reasons.get(block_reason,0)+1
                 continue
-            if not self.journal.claim(cohort,sig,decision_ms):
+            tg_cohort=getattr(self.cfg,'pro_telegram_cohort','standard-pro-v2')
+            notify=bool(getattr(self.cfg,'pro_telegram_enabled',False)
+                        and tg_cohort in (cohort,'both') and not self.cfg.dry_run)
+            sig.journal.update(shadow_only=True,notification_policy='pro-shadow-v1' if cohort==PRO_COHORT else 'pro-shadow-v2')
+            if not self.journal.record_pro_idea(cohort,sig,decision_ms,notify=notify):
                 reasons['pro_setup_already_used']=reasons.get('pro_setup_already_used',0)+1
                 continue
-            sig.journal.update(shadow_only=True,notification_policy='pro-shadow-v1' if cohort==PRO_COHORT else 'pro-shadow-v2')
-            self.journal.add_shadow(cohort,sig,decision_ms)
             if getattr(self.cfg,'pro_path_shadow_enabled',False):
                 self.journal.add_path_shadow(cohort,sig,decision_ms)
             recorded+=1
-            tg_cohort=getattr(self.cfg,'pro_telegram_cohort','standard-pro-v2')
-            if getattr(self.cfg,'pro_telegram_enabled',False) and tg_cohort in (cohort,'both') and not self.cfg.dry_run:
+            if notify:
                 notifications.append((cohort,sig))
             log.info('pro_shadow_recorded cohort=%s symbol=%s side=%s setup=%s quality=%.2f cost_r=%.3f regime=%s',
                      cohort,sig.symbol,sig.side,sig.strategy_version,
@@ -559,11 +560,17 @@ class Runner:
         for batch in batches:
             notifications.extend(self.record_pro_batch(batch,fresh_books,decision_ms,(decision_ms,upper)))
         for cohort,sig in notifications:
+            if not self.journal.pro_notification_transition(cohort,sig,"attempting",self.decision_now()):
+                continue
             try:
                 send_telegram(self.cfg.telegram_token,self.cfg.telegram_chat_id,
                               format_pro_signal(sig,self.cfg.timezone))
             except Exception as exc:
-                log.warning('pro_shadow_telegram_failed cohort=%s symbol=%s kind=%s',cohort,sig.symbol,type(exc).__name__)
+                status="failed" if isinstance(exc,TelegramRejected) else "uncertain"
+                self.journal.pro_notification_transition(cohort,sig,status,self.decision_now())
+                log.warning('pro_shadow_telegram_%s cohort=%s symbol=%s kind=%s',status,cohort,sig.symbol,type(exc).__name__)
+            else:
+                self.journal.pro_notification_transition(cohort,sig,"sent",self.decision_now())
 
     def run_pro_v2_shadows(self, symbols, fresh_books, pro_v2_peers, now_ms, collect_only=False):
         """Evaluate and paper-record standard-pro-v2 in parallel with v1."""
