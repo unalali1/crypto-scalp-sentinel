@@ -156,7 +156,37 @@ def _concentration(rows):
     return max(max(symbols.values(),default=0),max(days.values(),default=0))/total if total else None
 
 
-def cohort_report(trades,plan,arm,asof_ms,control_export=None):
+def ledger_coverage(rows,events,plan,arm,end):
+    """Match every mature recorded ledger event to its exact outcome."""
+    if events is None:
+        return dict(complete=False,reason="opportunity_ledger_not_supplied")
+    expected=set()
+    invalid=0
+    for event in events:
+        if event.get("cohort")!=arm or event.get("stage")!="recorded":
+            continue
+        stamp=event.get("observed_ms")
+        if not isinstance(stamp,int):
+            invalid+=1
+            continue
+        if not plan["start_ms"]<=stamp<end:
+            continue
+        p=event.get("details") or {}
+        key=p.get("paired_opportunity_id") or event.get("opportunity_id")
+        if not isinstance(key,str) or not key or (key,stamp) in expected:
+            invalid+=1
+        else:
+            expected.add((key,stamp))
+    observed={(key,row["sent_at_ms"]) for key,row in rows.items()}
+    missing=expected-observed
+    orphan=observed-expected
+    return dict(complete=not (missing or orphan or invalid),
+                expected=len(expected),observed=len(observed),
+                missing_outcomes=len(missing),unregistered_outcomes=len(orphan),
+                invalid_ledger_events=invalid)
+
+
+def cohort_report(trades,plan,arm,asof_ms,control_export=None,opportunity_events=None):
     validate_plan(plan)
     if arm not in plan["arms"]:
         raise ValueError("unregistered arm")
@@ -164,6 +194,7 @@ def cohort_report(trades,plan,arm,asof_ms,control_export=None):
     rows,issues,recent,end=mature_rows(trades,plan,arm,asof_ms)
     complete=[r for r in rows.values() if r["value"] is not None]
     n=len(complete)
+    coverage=ledger_coverage(rows,opportunity_events,plan,arm,end)
     unresolved=sum(issues.values())
     regimes=Counter(r["regime"] for r in complete)
     span=(max(r["sent_at_ms"] for r in complete)-min(r["sent_at_ms"] for r in complete))/DAY_MS if n else 0
@@ -181,6 +212,8 @@ def cohort_report(trades,plan,arm,asof_ms,control_export=None):
         reasons.append("insufficient_preregistered_regimes")
     if unresolved:
         reasons.append("matured_ideas_unresolved")
+    if not coverage["complete"]:
+        reasons.append("opportunity_ledger_coverage_not_verified")
     if gap_rate is None or gap_rate>=.02:
         reasons.append("data_gap_rate")
     if stress is None or stress<=0:
@@ -206,8 +239,9 @@ def cohort_report(trades,plan,arm,asof_ms,control_export=None):
                 unresolved_reasons=dict(issues),observed_span_days=span,
                 regime_counts=dict(regimes),alpha_per_hypothesis=alpha,
                 complete_case_mean_low_r=mean,
-                primary_all_idea_mean_low_r=mean if not unresolved else None,
-                double_cost_mean_low_r=stress if not unresolved else None,
+                primary_all_idea_mean_low_r=mean if not unresolved and coverage["complete"] else None,
+                double_cost_mean_low_r=stress if not unresolved and coverage["complete"] else None,
+                opportunity_coverage=coverage,
                 block_lower_bounds=bounds,positive_gain_concentration=concentration,
                 data_gap_rate=gap_rate,matched_null=null,reasons=reasons,
                 numeric_gates_pass=not reasons,
@@ -217,13 +251,15 @@ def cohort_report(trades,plan,arm,asof_ms,control_export=None):
                 note="Research only; no automatic promotion or release gate.")
 
 
-def paired_report(trades,plan,left,right,asof_ms):
+def paired_report(trades,plan,left,right,asof_ms,opportunity_events=None):
     validate_plan(plan)
     if left==right or left not in plan["arms"] or right not in plan["arms"]:
         raise ValueError("distinct registered arms required")
     trades=list(trades)
-    a,ai,_,_=mature_rows(trades,plan,left,asof_ms)
+    a,ai,_,end=mature_rows(trades,plan,left,asof_ms)
     b,bi,_,_=mature_rows(trades,plan,right,asof_ms)
+    ac=ledger_coverage(a,opportunity_events,plan,left,end)
+    bc=ledger_coverage(b,opportunity_events,plan,right,end)
     deltas=[]
     mismatches=0
     incomplete=0
@@ -238,7 +274,7 @@ def paired_report(trades,plan,left,right,asof_ms):
                                value=y["value"]-x["value"]))
     missing=len(a.keys()^b.keys())
     issues=sum(ai.values())+sum(bi.values())
-    complete=not (missing or mismatches or incomplete or issues)
+    complete=not (missing or mismatches or incomplete or issues) and ac["complete"] and bc["complete"]
     alpha=.05/len(plan["attempted_hypotheses"])
     daily=defaultdict(lambda:{"pairs":0,"delta_total_r":0.0})
     for d in deltas:
@@ -249,6 +285,7 @@ def paired_report(trades,plan,left,right,asof_ms):
                 matched_resolved=len(deltas),unmatched_ideas=missing,
                 identity_mismatches=mismatches,incomplete_pairs=incomplete,
                 left_issues=dict(ai),right_issues=dict(bi),
+                left_opportunity_coverage=ac,right_opportunity_coverage=bc,
                 complete_pair_coverage=complete,
                 complete_case_mean_delta=sum(d["value"] for d in deltas)/len(deltas) if deltas else None,
                 paired_mean_delta=sum(d["value"] for d in deltas)/len(deltas) if deltas and complete else None,
@@ -363,10 +400,11 @@ def main():
         parser.error("invalid or oversized trade list")
     asof=payload["asof_ms"]
     controls=payload.get("controls",{})
+    events=payload.get("opportunity_events")
     arms=list(plan["arms"])
     report=dict(protocol=VERSION,plan=plan,asof_ms=asof,
-                arms=[cohort_report(trades,plan,arm,asof,controls.get(arm)) for arm in arms],
-                paired=[paired_report(trades,plan,left,right,asof)
+                arms=[cohort_report(trades,plan,arm,asof,controls.get(arm),events) for arm in arms],
+                paired=[paired_report(trades,plan,left,right,asof,events)
                         for i,left in enumerate(arms) for right in arms[i+1:]],
                 release_authorization=False,automatic_promotion=False)
     print(json.dumps(report,indent=2,allow_nan=False))
