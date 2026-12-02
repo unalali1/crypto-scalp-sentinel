@@ -1,7 +1,17 @@
 """Pre-delivery price and cost gates shared by primary and shadow cohorts."""
 from math import isfinite
+from decimal import Decimal
 from .engine import price_round
 from .standard_quality import enhanced, risk_plan
+
+
+def cost_break_even(entry, sign, fee_bps, exit_friction_bps, tick_size):
+    """Remaining unit's fee-inclusive break-even before funding."""
+    e = Decimal(str(entry))
+    f = Decimal(str(fee_bps)) / 10000
+    g = (Decimal(str(fee_bps)) + Decimal(str(exit_friction_bps))) / 10000
+    b = e * (1 + sign * f) / (1 - sign * g)
+    return price_round(b, tick_size, up=sign == 1)
 
 
 def prepare(signal, book, now_ms, cfg):
@@ -104,8 +114,7 @@ def prepare_standard(signal, book, now_ms, cfg):
     hold_minutes = getattr(signal, 'max_hold_minutes_override', None) or cfg.max_hold_minutes
     be_stop = entry
     if getattr(signal, 'cost_adjusted_be', False):
-        roundtrip_frac = (2*cfg.fee_bps+exit_bps)/10000
-        be_stop = price_round(entry*(1+sign*roundtrip_frac), signal.tick_size, up=sign == 1)
+        be_stop = cost_break_even(entry, sign, cfg.fee_bps, exit_bps, signal.tick_size)
     signal.entry = entry
     signal.tp1 = price_round(entry+sign*tp1_r*risk, signal.tick_size, up=sign == 1)
     signal.tp2 = price_round(entry+sign*tp2_r*risk, signal.tick_size, up=sign == 1)
