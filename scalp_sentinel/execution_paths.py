@@ -24,12 +24,16 @@ class Path:
     exit_price: float | None = None
     mfe: float = 0.0
     mae: float = 0.0
+    mfe_upper: float | None = None
+    mae_upper: float | None = None
 
 
 def _excursion(p, x, entry):
     if p.phase not in ("OPEN", "TP1_HIT"):
         return p
-    return replace(p, mfe=max(p.mfe,x-entry), mae=max(p.mae,entry-x))
+    return replace(p, mfe=max(p.mfe,x-entry), mae=max(p.mae,entry-x),
+                   mfe_upper=max(p.mfe if p.mfe_upper is None else p.mfe_upper,x-entry),
+                   mae_upper=max(p.mae if p.mae_upper is None else p.mae_upper,entry-x))
 
 
 def _event(p, x, ts, entry, stop, tp1, tp2, be, penetrate, sign,
@@ -189,6 +193,28 @@ def path_economics(trade, path):
     return gross,cost,gross-cost
 
 
+def merge_equivalent_paths(paths):
+    """Collapse excursion-only differences without losing marginal extrema.
+
+    Execution and funding depend on phase, entry/partial/exit times and
+    exit price, not on excursion. Keep the four marginal MFE/MAE bounds.
+    Do not merge distinct exposure or cash-flow histories.
+    """
+    merged={}
+    for path in paths:
+        key=(path.phase,path.filled,path.tp1,path.exit_time,path.exit_price)
+        prev=merged.get(key)
+        high_mfe=path.mfe if path.mfe_upper is None else path.mfe_upper
+        high_mae=path.mae if path.mae_upper is None else path.mae_upper
+        if prev is None:
+            merged[key]=replace(path,mfe_upper=high_mfe,mae_upper=high_mae)
+        else:
+            merged[key]=replace(prev,mfe=min(prev.mfe,path.mfe),mae=min(prev.mae,path.mae),
+                                mfe_upper=max(prev.mfe_upper,high_mfe),
+                                mae_upper=max(prev.mae_upper,high_mae))
+    return set(merged.values())
+
+
 def advance_paths(trade,candles,agg_loader=None):
     trade=dict(trade)
     p=trade["journal_json"]=dict(trade.get("journal_json") or {})
@@ -220,7 +246,7 @@ def advance_paths(trade,candles,agg_loader=None):
                 p["agg_verified_minutes"]=p.get("agg_verified_minutes",0)+1
             else:
                 p["agg_unresolved_minutes"]=p.get("agg_unresolved_minutes",0)+1
-        paths=candidates
+        paths=merge_equivalent_paths(candidates)
         trade["last_checked_ms"]=ts
         if all(x.phase not in ACTIVE_PHASES for x in paths):
             break
@@ -239,7 +265,9 @@ def advance_paths(trade,candles,agg_loader=None):
         for name in ("mfe","mae"):
             values=[getattr(x,name)/risk for x in exposures]
             p[name+"_r_low"]=min(values)
-            p[name+"_r_high"]=max(values)
+            p[name+"_r_high"]=max(
+                (getattr(x,name) if getattr(x,name+"_upper") is None
+                 else getattr(x,name+"_upper"))/risk for x in exposures)
             p[name+"_r"]=min(values)
     if active:
         trade["status"]=next(x for x in ("OPEN","TP1_HIT","AWAITING_ENTRY") if x in active)
