@@ -149,7 +149,10 @@ class StandardTests(unittest.TestCase):
                 if path.endswith('/time'):return {'serverTime':self.remote}
                 return {'bidPrice':'100.09','askPrice':'100.11','time':now}
             def context_candles(self,symbol,tf,asof):
-                return [[0,'100','101','99','100','10',1]]*60
+                duration={"4h":14400000,"1d":86400000}[tf]
+                end=asof//duration*duration
+                return [[t,'100','101','99','100','10',t+duration-1]
+                        for t in range(end-60*duration,end,duration)]
         client=Client()
         settings=replace(config(),primary_strategy='standard',symbols=('TEST',),
                          shadow_enabled=False,fee_bps=0,slippage_bps=0,standard_enhanced=False)
@@ -177,7 +180,10 @@ class StandardTests(unittest.TestCase):
         class Client:
             def context_candles(self,symbol,tf,asof):
                 calls.append((symbol,tf))
-                return [[0,'100','101','99','100','10',1]]*60
+                duration={"4h":14400000,"1d":86400000}[tf]
+                end=asof//duration*duration
+                return [[t,'100','101','99','100','10',t+duration-1]
+                        for t in range(end-60*duration,end,duration)]
         runner=Runner.__new__(Runner)
         runner.client=Client()
         runner.exchange={'TEST':{'filters':[{'filterType':'PRICE_FILTER','tickSize':'0.01'}]}}
