@@ -49,6 +49,18 @@ class OperationalV3(unittest.TestCase):
         self.assertEqual(end["last_checked_ms"],3*MINUTE)
         self.assertNotIn("tracking_gap_ms",end["journal_json"])
 
+    def test_nested_deadline_never_extends_parent_and_restores_after_failure(self):
+        from scalp_sentinel.binance_client import BinanceClient,BinanceError
+        import time
+        client=BinanceClient("https://unused.invalid")
+        past=time.monotonic()-1
+        with client.deadline_scope(past):
+            with client.deadline_scope(time.monotonic()+100):
+                with self.assertRaisesRegex(BinanceError,"scan_deadline"):
+                    client.get("/fapi/v1/time")
+            self.assertEqual(client._local.deadline,past)
+        self.assertEqual(client._local.deadline,float("inf"))
+
     def test_complete_pages_reused_but_gaps_retried(self):
         from scalp_sentinel.tracker import TrackingHistory
         c=Mock()
