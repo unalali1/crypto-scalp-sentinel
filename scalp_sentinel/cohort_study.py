@@ -381,13 +381,32 @@ def matched_null_report(trades,plan,arm,asof_ms,control_export):
     return result
 
 
+def read_study_inputs(conn,plan):
+    """Call inside a read-only repeatable-read transaction; no schema writes."""
+    validate_plan(plan)
+    arms=list(plan["arms"])
+    bounds=(arms,plan["start_ms"],plan["end_ms"])
+    outcomes=conn.execute("""SELECT cohort,trade FROM scalp_shadow_outcomes
+        WHERE cohort=ANY(%s) AND sent_at_ms >= %s AND sent_at_ms < %s
+        ORDER BY sent_at_ms,cohort,setup_id LIMIT 100001""",bounds).fetchall()
+    events=conn.execute("""SELECT cohort,opportunity_id,stage,observed_ms,details
+        FROM scalp_opportunity_events WHERE cohort=ANY(%s) AND observed_ms >= %s
+        AND observed_ms < %s AND stage='recorded'
+        ORDER BY observed_ms,cohort,opportunity_id LIMIT 100001""",bounds).fetchall()
+    if len(outcomes)>100000 or len(events)>100000:
+        raise ValueError("study exceeds bounded export capacity")
+    return ([dict(t,cohort=cohort) for cohort,t in outcomes],
+            [dict(zip(("cohort","opportunity_id","stage","observed_ms","details"),r)) for r in events])
+
+
 def main():
     """Run a bounded read-only offline study from frozen JSON inputs."""
     import argparse
     import json
     from pathlib import Path
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("export",help="JSON with plan, asof_ms, trades and optional controls")
+    parser.add_argument("export",help="JSON with plan, asof_ms, trades, ledger and optional controls")
+    parser.add_argument("--database",action="store_true",help="Read outcomes and ledger using DATABASE_URL; no writes")
     args=parser.parse_args()
     file=Path(args.export)
     if file.stat().st_size>100_000_000:
@@ -395,12 +414,19 @@ def main():
     payload=json.loads(file.read_text(encoding="utf-8"))
     plan=payload["plan"]
     validate_plan(plan)
-    trades=payload["trades"]
-    if not isinstance(trades,list) or len(trades)>100000:
-        parser.error("invalid or oversized trade list")
     asof=payload["asof_ms"]
     controls=payload.get("controls",{})
-    events=payload.get("opportunity_events")
+    if args.database:
+        import os
+        import psycopg
+        with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            trades,events=read_study_inputs(conn,plan)
+    else:
+        trades=payload["trades"]
+        events=payload.get("opportunity_events")
+    if not isinstance(trades,list) or len(trades)>100000:
+        parser.error("invalid or oversized trade list")
     arms=list(plan["arms"])
     report=dict(protocol=VERSION,plan=plan,asof_ms=asof,
                 arms=[cohort_report(trades,plan,arm,asof,controls.get(arm),events) for arm in arms],
