@@ -1,5 +1,6 @@
 """Read-only public Binance USD-M futures REST client."""
 import threading
+from .request_budget import RequestBudget
 import time
 from math import isfinite
 from concurrent.futures import ThreadPoolExecutor
@@ -26,6 +27,7 @@ class BinanceClient:
         self._cache = {}
         self._cache_lock = threading.Lock()
         self._blocked_until = 0.0
+        self.budget = RequestBudget()
 
     def _session(self):
         session = getattr(self._local, "session", None)
@@ -46,15 +48,21 @@ class BinanceClient:
             remaining = getattr(self._local, 'deadline', float('inf')) - time.monotonic()
             if remaining <= 0:
                 raise BinanceError('scan_deadline')
+            if not self.budget.admit(path,params):
+                raise BinanceError("local_request_budget")
+            started=time.monotonic()
             response = self._session().get(f"{self.base_url}{path}", params=params,
                                           timeout=min(10, remaining))
+            self.budget.observe(response.headers,response.status_code,(time.monotonic()-started)*1000)
             if response.status_code in (418, 429):
                 try:
                     wait = float(response.headers.get('Retry-After', 60))
+                    if not isfinite(wait):
+                        wait=3600 if response.status_code==418 else 60
                 except (TypeError, ValueError):
-                    wait = 60
+                    wait = 3600 if response.status_code==418 else 60
                 with self._cache_lock:
-                    self._blocked_until = max(self._blocked_until, time.monotonic()+min(3600,max(60,wait)))
+                    self._blocked_until = max(self._blocked_until, time.monotonic()+max(60,wait))
             response.raise_for_status()
             result = response.json()
             if isinstance(result, dict) and result.get("code", 0) < 0:
@@ -68,6 +76,7 @@ class BinanceClient:
 
     def symbol_info(self):
         data = self.get("/fapi/v1/exchangeInfo")
+        self.budget.set_exchange_limit(data.get("rateLimits",[]))
         return {
             r["symbol"]: r for r in data["symbols"]
             if r.get("contractType") in ("PERPETUAL", "TRADIFI_PERPETUAL")
