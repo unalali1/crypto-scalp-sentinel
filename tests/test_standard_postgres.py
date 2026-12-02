@@ -156,6 +156,33 @@ class PostgresForward(unittest.TestCase):
         r2.storage.conn.commit()
         self.assertEqual(count,1)
 
+    def test_shadow_tracking_rotates_over_page_boundary_and_reuses_history(self):
+        import json
+        from unittest.mock import Mock
+        from test_audit_p0_tracker import trade,bar
+        from scalp_sentinel.tracker import MINUTE
+        c=self.storage(); j=Journal(c.conn)
+        for i in range(201):
+            t=trade()
+            t["symbol"]="B" if i==200 else "A"
+            t["journal_json"]["costs_complete"]=True
+            c.conn.execute("""INSERT INTO scalp_shadow_outcomes
+                (cohort,setup_id,trade,status,sent_at_ms)
+                VALUES ('fixture',%s,%s::jsonb,'OPEN',0)""",(f"{i:03}",json.dumps(t)))
+        c.conn.commit()
+        client=Mock()
+        client.get.return_value=[bar(1,100,100.2,99.9,100),bar(2,100,100.2,99.9,100)]
+        now=3*MINUTE+2000
+        j.track_shadows(client,now,budget_seconds=40)
+        self.assertEqual(client.get.call_count,1)
+        self.assertEqual(c.conn.execute("SELECT count(*) FROM scalp_shadow_outcomes WHERE tracking_attempt_ms=%s",(now,)).fetchone()[0],200)
+        c.conn.commit()
+        c2=self.storage(); j2=Journal(c2.conn)
+        j2.track_shadows(client,now+1,budget_seconds=40)
+        self.assertEqual(client.get.call_count,2)
+        self.assertEqual(c2.conn.execute("SELECT tracking_attempt_ms FROM scalp_shadow_outcomes WHERE setup_id='200'").fetchone()[0],now+1)
+        c2.conn.commit()
+
     def test_htf_zone_rearm_persists_across_restart_and_ignores_old_observation(self):
         from scalp_sentinel.confluence import observable_zones
         from scalp_sentinel.forward_report import confluence_diagnostics
