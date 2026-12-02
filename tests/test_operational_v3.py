@@ -49,6 +49,39 @@ class OperationalV3(unittest.TestCase):
         self.assertEqual(end["last_checked_ms"],3*MINUTE)
         self.assertNotIn("tracking_gap_ms",end["journal_json"])
 
+    def test_complete_pages_reused_but_gaps_retried(self):
+        from scalp_sentinel.tracker import TrackingHistory
+        c=Mock()
+        c.get.side_effect=[[],[bar(1,100,100.2,99.9,100)]]
+        h=TrackingHistory(c)
+        self.assertEqual(h.get("TEST",MINUTE,MINUTE),([],MINUTE))
+        self.assertIsNone(h.get("TEST",MINUTE,MINUTE)[1])
+        self.assertIsNone(h.get("TEST",MINUTE,MINUTE)[1])
+        self.assertEqual(h.hits,1)
+        self.assertEqual(c.get.call_count,2)
+        self.assertEqual(c.get.call_args.kwargs["limit"],1)
+
+    def test_rate_limit_retains_server_retry_after_and_book_header_ignored(self):
+        from scalp_sentinel.binance_client import BinanceClient, RateLimited
+        client=BinanceClient("https://unused.invalid")
+        reply=Mock(status_code=200,headers={"X-MBX-USED-WEIGHT-1M":"999999"})
+        reply.json.return_value={"bidPrice":"100"}
+        session=Mock()
+        session.get.return_value=reply
+        with patch.object(client,"_session",return_value=session):
+            client.get("/fapi/v1/ticker/bookTicker",symbol="TEST")
+            self.assertIsNone(client.budget.snapshot()["server_header_weight"])
+            reply.status_code=418
+            reply.headers={"Retry-After":"7200"}
+            with self.assertRaises(RateLimited):
+                client.get("/fapi/v1/time")
+            self.assertGreater(client._blocked_until,0)
+            import time
+            self.assertGreater(client._blocked_until-time.monotonic(),7199)
+            with self.assertRaises(RateLimited):
+                client.get("/fapi/v1/time")
+            self.assertEqual(session.get.call_count,2)
+
     def test_depth_bridge_pu_gap_and_staleness(self):
         d=DepthState("BTCUSDT")
         seed=dict(lastUpdateId=100,bids=[["99","1"],["98","2"]],asks=[["101","1"]])
