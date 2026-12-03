@@ -1,6 +1,8 @@
 """Structural price confluence zones from closed period levels and higher-timeframe SMAs."""
 from datetime import datetime, timezone
 from hashlib import sha1
+from math import isfinite, log
+from .confluence import closed_context_rows
 from .confluence import _atr
 
 
@@ -53,17 +55,67 @@ def _cluster(points, tolerance):
     return groups
 
 
-def detect_price_zones(symbol, snapshot, tick_size):
+def _closed_calendar_rows(rows, timeframe, asof_ms):
+    """Weekly UTC Monday and calendar-month bars; no assumed 30-day month."""
+    try:
+        valid=[]
+        for r in rows:
+            start=int(r[0]); end=int(r[6])+1
+            if end>asof_ms:
+                continue
+            dt=datetime.fromtimestamp(start/1000,tz=timezone.utc)
+            if dt.hour or dt.minute or dt.second or start%1000:
+                return []
+            if timeframe=="1w":
+                if dt.weekday()!=0 or end-start!=604800000:
+                    return []
+            else:
+                nxt=datetime(dt.year+(dt.month==12),1 if dt.month==12 else dt.month+1,1,tzinfo=timezone.utc)
+                if dt.day!=1 or end!=int(nxt.timestamp()*1000):
+                    return []
+            o,h,l,c,v=map(float,r[1:6])
+            if not all(isfinite(x) for x in (o,h,l,c,v)) or l<=0 or v<0 or not l<=min(o,c)<=max(o,c)<=h:
+                return []
+            if valid and int(valid[-1][6])+1!=start:
+                return []
+            valid.append(r)
+        if not valid:
+            return []
+        now=datetime.fromtimestamp(asof_ms/1000,tz=timezone.utc)
+        day=asof_ms//86400000*86400000
+        expected=(day-now.weekday()*86400000 if timeframe=="1w" else
+                  int(datetime(now.year,now.month,1,tzinfo=timezone.utc).timestamp()*1000))
+        return valid if int(valid[-1][6])+1==expected else []
+    except (TypeError,ValueError,IndexError,OverflowError):
+        return []
+
+
+def _stable_zone_id(symbol,center,tick_size):
+    # Fixed logarithmic price lattice, independent of live quote; fixed
+    # exchange tick lattice for the very lowest price region.
+    tick=float(tick_size)
+    if center<=0 or tick<=0:
+        raise ValueError("invalid zone center or tick")
+    bucket=("tick",round(center/(10*tick))) if center<10000*tick else ("log",round(log(center/tick)/log(1.001)))
+    return sha1(f"{symbol}|structural-v2|{bucket}".encode()).hexdigest()[:20]
+
+
+def detect_price_zones(symbol, snapshot, tick_size, asof_ms=None):
     """Return closed-bar level clusters and daily/weekly SMA convergence zones."""
     price = _price(snapshot)
     hourly = snapshot.get("1h") or []
     daily = snapshot.get("1d") or []
     weekly = snapshot.get("1w") or []
     monthly = snapshot.get("1M") or []
-    if price <= 0 or len(hourly) < 20:
+    if asof_ms is not None:
+        hourly=closed_context_rows(hourly,"1h",asof_ms,minimum=20)
+        daily=closed_context_rows(daily,"1d",asof_ms,minimum=1)
+        weekly=_closed_calendar_rows(weekly,"1w",asof_ms)
+        monthly=_closed_calendar_rows(monthly,"1M",asof_ms)
+    if not isfinite(price) or price <= 0 or len(hourly) < 20:
         return []
     atr = _atr(hourly)
-    tolerance = max(atr * 0.25, price * 0.001)
+    tolerance = max(atr * 0.25, (float(hourly[-1][4]) if asof_ms is not None else price) * 0.001)
     points = []
 
     for tf, rows, count in (("D", daily, 20), ("W", weekly, 12), ("M", monthly, 12)):
@@ -78,7 +130,9 @@ def detect_price_zones(symbol, snapshot, tick_size):
     # confirmed 1h and 4h candles so the levels are stable in the scanner.
     fib_ratios = (0, 0.114, 0.214, 0.34, 0.382, 0.5, 0.618, 0.66, 0.786, 0.886, 1)
     for tf in ("1h", "4h"):
-        rows = snapshot.get(tf) or []
+        rows = (hourly if tf=="1h" else snapshot.get(tf) or [])
+        if asof_ms is not None and tf=="4h":
+            rows=closed_context_rows(rows,"4h",asof_ms,minimum=300)
         if len(rows) < 300:
             continue
         window = rows[-300:]
@@ -128,9 +182,7 @@ def detect_price_zones(symbol, snapshot, tick_size):
         high = max(value for value, _ in group)
         center = sum(value for value, _ in group) / len(group)
         sources = sorted({label for _, label in group})
-        stable_step = max(price * 0.001, float(tick_size) * 10)
-        key = f"{symbol}|{round(center / stable_step)}"
-        zone_id = sha1(key.encode()).hexdigest()[:20]
+        zone_id=_stable_zone_id(symbol,center,tick_size)
         fib_sources = [label for label in sources
                        if " fib " in f" {label.lower()} " or "extension " in label.lower()]
         strong = is_period_cluster or is_ma_cluster or (bool(fib_sources) and len(sources) > len(fib_sources))
@@ -216,8 +268,7 @@ def nearby_zone_alert(symbol, snapshot, zones, tick_size):
     if approach is None:
         return None
     role, direction = approach
-    stable_step = max(price * 0.001, float(tick_size) * 10)
-    zone_id = sha1(f"{symbol}|{round(center / stable_step)}".encode()).hexdigest()[:20]
+    zone_id=_stable_zone_id(symbol,center,tick_size)
     is_strong = any(item[0].get("strength") == "strong" for item in members)
     return {
         "alert_id": f"{symbol}:{zone_id}", "zone_key": min((item[0] for item in members), key=lambda item: abs(item["center"] - center))["zone_id"], "symbol": symbol,

@@ -4,6 +4,7 @@ Only confirmed, closed-candle divergences near a recent swing pivot are reported
 These are context alerts, not trade recommendations or entry signals.
 """
 from datetime import datetime, timezone
+from math import isfinite
 from zoneinfo import ZoneInfo
 from .engine import price_round
 
@@ -184,12 +185,33 @@ def _series_divergences(rows, max_age=MAX_CONFIRMATION_AGE):
     return output
 
 
+def closed_context_rows(rows,timeframe,asof_ms,minimum=60):
+    """Reject stale, duplicate, malformed or incomplete closed HTF history."""
+    duration={"1h":3600000,"4h":14400000,"1d":86400000}[timeframe]
+    try:
+        # Only the current unfinished bar may be dropped.
+        closed=[r for r in rows if int(r[6])+1<=asof_ms]
+        from .pro_context import closed_history
+        if not closed_history(closed,duration,asof_ms,minimum):
+            return []
+        for r in closed:
+            o,h,l,c,v=map(float,r[1:6])
+            if not all(isfinite(x) for x in (o,h,l,c,v)) or l<=0 or v<0 or not l<=min(o,c)<=max(o,c)<=h:
+                return []
+        return closed
+    except (TypeError,ValueError,IndexError,OverflowError):
+        return []
+
+
 def detect_confluences(symbol,snapshot,tick_size,timeframes=("4h","1d"),
-                       max_age=MAX_CONFIRMATION_AGE,max_distance_atr=MAX_DISTANCE_ATR):
+                       max_age=MAX_CONFIRMATION_AGE,max_distance_atr=MAX_DISTANCE_ATR,
+                       asof_ms=None):
     """Find non-repainting divergence + nearby confirmed-pivot confluence zones."""
     alerts=[]
     for timeframe in timeframes:
         rows=snapshot.get(timeframe) or []
+        if asof_ms is not None:
+            rows=closed_context_rows(rows,timeframe,asof_ms)
         if len(rows)<60:
             continue
         atr=_atr(rows)
@@ -202,15 +224,23 @@ def detect_confluences(symbol,snapshot,tick_size,timeframes=("4h","1d"),
             if max_distance_atr is not None and abs(price-pivot)>atr*max_distance_atr:
                 continue
             tick=float(tick_size)
-            low=price_round(max(tick,pivot-half),tick_size,up=False)
-            high=price_round(pivot+half,tick_size,up=True)
+            confirmation_i=pivot_i+PIVOT_RIGHT
+            # Freeze geometry at confirmation, not the latest moving ATR.
+            zone_atr=_atr(rows[:confirmation_i+1]) if asof_ms is not None else atr
+            if zone_atr<=0:
+                continue
+            zone_half=max(zone_atr*ZONE_ATR,pivot*.0005) if asof_ms is not None else half
+            low=price_round(max(tick,pivot-zone_half),tick_size,up=False)
+            high=price_round(pivot+zone_half,tick_size,up=True)
             pivot_ts=int(rows[pivot_i][0])
             alerts.append({
                 "alert_id":f"{symbol}:{timeframe}:{side}:{pivot_ts}",
                 "symbol":symbol,"side":side,"timeframe":timeframe,
                 "indicators":indicators,"pivot":pivot,"zone_low":low,
-                "zone_high":high,"price":price,"atr":atr,
+                "zone_high":high,"price":price,"atr":zone_atr,
                 "pivot_ts":pivot_ts,"age_bars":age,
+                "confirmation_ms":int(rows[confirmation_i][6])+1 if len(rows[confirmation_i])>6 else None,
+                "context_version":"closed-pivot-v2" if asof_ms is not None else "legacy",
             })
     return alerts
 
@@ -227,16 +257,18 @@ def _current_spot(snapshot):
     return float(rows[-1][4]) if rows else 0.0
 
 
-def nearby_confluence_alerts(symbol,snapshot,tick_size,timeframes=("4h","1d")):
+def nearby_confluence_alerts(symbol,snapshot,tick_size,timeframes=("4h","1d"),
+                             asof_ms=None,zones=None,price=None):
     """Return 4h/1d divergence zones only when live price approaches or enters them."""
-    price=_current_spot(snapshot)
-    if price<=0:
+    price=_current_spot(snapshot) if price is None else price
+    if not isfinite(price) or price<=0:
         return []
     five=snapshot.get("5m") or []
     recent_closes=[float(r[4]) for r in five[-6:]] if len(five)>=2 else []
     movement=price-recent_closes[0] if recent_closes else 0.0
-    zones=detect_confluences(symbol,snapshot,tick_size,timeframes=timeframes,
-                             max_age=24,max_distance_atr=None)
+    if zones is None:
+        zones=detect_confluences(symbol,snapshot,tick_size,timeframes=timeframes,
+                                 max_age=24,max_distance_atr=None,asof_ms=asof_ms)
     out=[]
     for zone in zones:
         low,high,atr=zone["zone_low"],zone["zone_high"],zone["atr"]
@@ -266,6 +298,7 @@ def nearby_confluence_alerts(symbol,snapshot,tick_size,timeframes=("4h","1d")):
             price=price,
             distance=distance,
             distance_pct=pct,
+            alert_type="htf-proximity",
             role=role,
             approach=approach,
         ))
@@ -315,3 +348,70 @@ def format_confluence_proximity_digest(alerts,tz):
         )
     lines.extend(["", "Önden bilgilendirme amaçlıdır; giriş/stop içeren işlem sinyali değildir."])
     return "\n".join(lines)
+
+
+def fresh_context_price(snapshot,asof_ms):
+    """No stale close fallback for proximity alerts or rearming."""
+    try:
+        book=snapshot["book"]
+        bid,ask=float(book["bidPrice"]),float(book["askPrice"])
+        age=asof_ms-int(book["time"])
+        if isfinite(bid) and isfinite(ask) and 0<bid<=ask and -2000<=age<=15000:
+            return (bid+ask)/2
+    except (KeyError,TypeError,ValueError,OverflowError):
+        pass
+    return None
+
+
+def observable_zones(zones):
+    """All valid zones, including distant zones needed for rearming."""
+    return [dict(z,zone_id=z["alert_id"],zone_key=z["alert_id"],
+                 low=z["zone_low"],high=z["zone_high"],atr1h=z["atr"],
+                 hysteresis_version="htf-v2") for z in zones]
+
+
+def context_response(alert, hourly_rows, asof_ms, horizons=(1,4,24)):
+    """Read-only directional response in ATR units after the alert.
+
+    Start at the first full UTC hour at/after the recorded alert. Require
+    every closed bar through the fixed horizon. This measures subsequent
+    price response, not entry/exit economics or strategy profitability.
+    """
+    hour=3600000
+    details=alert.get("context_details",alert)
+    stamp=alert.get("detected_ms")
+    try:
+        price=float(details["price"])
+        atr=float(details["atr1h"])
+        side=details["side"]
+        if not isinstance(stamp,int) or side not in ("LONG","SHORT") or not all(isfinite(x) and x>0 for x in (price,atr)):
+            raise ValueError("invalid alert")
+    except (KeyError,TypeError,ValueError,OverflowError):
+        return {"available":False,"reason":"missing_alert_evidence"}
+    start=(stamp+hour-1)//hour*hour
+    sign=1 if side=="LONG" else -1
+    out={}
+    for n in horizons:
+        end=start+n*hour
+        if end>asof_ms:
+            out[str(n)]={"status":"not_mature"}
+            continue
+        try:
+            rows=[r for r in hourly_rows if start<=int(r[0])<end]
+            if len(rows)!=n or [int(r[0]) for r in rows]!=list(range(start,end,hour)):
+                raise ValueError("missing hour")
+            for r in rows:
+                o,h,l,c,v=map(float,r[1:6])
+                if int(r[6])+1!=int(r[0])+hour or not all(isfinite(x) for x in (o,h,l,c,v)) or l<=0 or v<0 or not l<=min(o,c)<=max(o,c)<=h:
+                    raise ValueError("invalid hour")
+            highs=[float(r[2]) for r in rows]
+            lows=[float(r[3]) for r in rows]
+            favorable=(max(highs)-price if sign==1 else price-min(lows))/atr
+            adverse=(price-min(lows) if sign==1 else max(highs)-price)/atr
+            out[str(n)]={"status":"complete","directional_close_atr":sign*(float(rows[-1][4])-price)/atr,
+                         "favorable_excursion_atr":max(0,favorable),
+                         "adverse_excursion_atr":max(0,adverse)}
+        except (TypeError,ValueError,IndexError,OverflowError):
+            out[str(n)]={"status":"missing_or_invalid_history"}
+    return dict(available=True,start_ms=start,horizons=out,
+                note="Observed price response only; partial first hour excluded; no order simulation.")

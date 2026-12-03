@@ -405,9 +405,20 @@ class StandardProShadowTests(unittest.TestCase):
             r.journal = Journal()
             r.exchange = {"BTCUSDT": {"filters": [{"filterType": "PRICE_FILTER", "tickSize": "0.1"}]}}
             r.snapshots = {"BTCUSDT": snap}
-            r.client = type("C", (), {"context_candles": lambda *_a: [[0, "100", "101", "99", "100", "10", 1]] * 60})()
-            with patch("scalp_sentinel.main.send_telegram") as send:
+            class Client:
+                stamp=NOW
+                def get(self,path):
+                    return [dict(snap["book"],symbol="BTCUSDT",time=self.stamp)]
+                def context_candles(self,symbol,tf,asof):
+                    duration={"4h":14400000,"1d":86400000}[tf]
+                    end=asof//duration*duration
+                    return [[t,"100","101","99","100","10",t+duration-1]
+                            for t in range(end-60*duration,end,duration)]
+            r.client=Client()
+            with patch("scalp_sentinel.main.send_telegram") as send, \
+                 patch("scalp_sentinel.main.detect_confluences",return_value=[fake_zone]):
                 self.assertEqual(r.proximity_context_tick(["BTCUSDT"], NOW), 1)
+                r.client.stamp=NOW+300000
                 self.assertEqual(r.proximity_context_tick(["BTCUSDT"], NOW + 300000), 0)
                 self.assertEqual(send.call_count, 1)
 

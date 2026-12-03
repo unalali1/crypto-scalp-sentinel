@@ -126,6 +126,71 @@ def pro_cohort_diagnostics(trades, cohort):
     }
 
 
+def experiment_diagnostics(trades):
+    """Descriptive results only; pool tags overlap and are not independent arms."""
+    groups=defaultdict(list)
+    for t in trades:
+        p=t.get("journal_json") or {}
+        if p.get("experiment_version")!="pro-paired-v1":
+            continue
+        arm=t.get("cohort",t.get("strategy_version"))
+        groups[(arm,"ALL")].append(t)
+        if p.get("experiment_family")=="sfp-direction-veto":
+            tags=set(p.get("swept_pools") or [])
+            if p.get("local_5m_swept"):
+                tags.add("local_5m")
+            for tag in tags or {"unknown"}:
+                groups[(arm,tag)].append(t)
+    out=[]
+    for (arm,tag),rows in sorted(groups.items()):
+        valid=[t for t in rows if t["status"] in ("NO_ENTRY","INVALIDATED")
+               or (t["status"] not in ACTIVE and t["status"]!="DATA_GAP"
+                   and (t.get("journal_json") or {}).get("costs_complete") is True
+                   and (t.get("journal_json") or {}).get("net_r_low") is not None)]
+        values=[0.0 if t["status"] in ("NO_ENTRY","INVALIDATED") else t["journal_json"]["net_r_low"]
+                for t in valid]
+        markouts={str(n):[t["journal_json"]["markout_r"][str(n)] for t in rows
+                           if t.get("journal_json",{}).get("markout_state")=="complete"]
+                  for n in (1,5,15)}
+        delays=[t["journal_json"]["realized_proxy_delay_ms"] for t in rows
+                if t.get("journal_json",{}).get("realized_proxy_delay_ms") is not None]
+        out.append(dict(arm=arm,pool=tag,ideas=len(rows),resolved=len(valid),
+            no_entry=sum(t["status"] in ("NO_ENTRY","INVALIDATED") for t in rows),
+            unresolved=len(rows)-len(valid),
+            complete_case_mean_low_r=sum(values)/len(values) if values else None,
+            mean_proxy_delay_ms=sum(delays)/len(delays) if delays else None,
+            markout_counts={k:len(v) for k,v in markouts.items()},
+            mean_markout_r={k:sum(v)/len(v) if v else None for k,v in markouts.items()},
+            note="Descriptive only; pool tags overlap; market minute-open proxy is not observed executable quote."))
+    return out
+
+
+def confluence_diagnostics(conn,start,end):
+    """Read context-only event metrics; no paper trade/return inference."""
+    events=conn.execute("""SELECT symbol,delivery,context_details FROM scalp_price_zone_alerts
+        WHERE alert_type='htf-proximity' AND detected_ms >= %s AND detected_ms < %s
+        ORDER BY detected_ms LIMIT 100001""",(start,end)).fetchall()
+    if len(events)>100000:
+        return {"available":False,"reason":"window_exceeds_report_capacity"}
+    groups=defaultdict(list)
+    for symbol,delivery,details in events:
+        groups[(details.get("timeframe","unknown"),details.get("side","unknown"))].append((symbol,delivery,details))
+    result=[]
+    for (tf,side),rows in sorted(groups.items()):
+        distances=[d["distance_pct"] for _,_,d in rows if isinstance(d.get("distance_pct"),(int,float))]
+        result.append(dict(timeframe=tf,side=side,alerts=len(rows),symbols=len({s for s,_,_ in rows}),
+            delivery_counts=dict(Counter(status for _,status,_ in rows)),
+            zone_inside=sum(d.get("distance")==0 for _,_,d in rows),
+            structural_overlap=sum(bool(d.get("structural_sources")) for _,_,d in rows),
+            mean_distance_pct=sum(distances)/len(distances) if distances else None))
+    # Cumulative state counters, not a reconstruction of past daily counts.
+    state=conn.execute("""SELECT count(*),COALESCE(sum(rearm_count),0),COALESCE(sum(observation_count),0)
+        FROM scalp_price_zone_state WHERE zone_key LIKE '%%:4h:%%' OR zone_key LIKE '%%:1d:%%'""").fetchone()
+    return dict(available=True,groups=result,cumulative_state=dict(zones=state[0],
+        rearms=int(state[1]),observations=int(state[2])),
+        note="Context-only alerts; state counters cumulative, not period-specific; no trading returns.")
+
+
 def read_window(conn,start,end,threshold=60):
     rows=conn.execute('SELECT '+','.join(COLUMNS)+''' FROM scalp_signal_outcomes
         WHERE sent_at_ms >= %s AND sent_at_ms < %s
@@ -133,8 +198,10 @@ def read_window(conn,start,end,threshold=60):
     trades=[dict(zip(COLUMNS,row)) for row in rows]
     scans=[r[0] for r in conn.execute('SELECT metrics FROM scalp_standard_scans WHERE observed_ms >= %s AND observed_ms < %s ORDER BY observed_ms',(start,end)).fetchall()]
     shadows=[r[0] for r in conn.execute("SELECT trade FROM scalp_shadow_outcomes WHERE cohort LIKE 'standard-%%' AND sent_at_ms >= %s AND sent_at_ms < %s",(start,end)).fetchall()]
+    context=confluence_diagnostics(conn,start,end)
     conn.commit()
     report=summarize_window(trades,scans,start,end)
+    report["htf_context_diagnostics"]=context
     low=[t for t in shadows if t.get('journal_json',{}).get('score_group')=='below'
          and t.get('journal_json',{}).get('notification_policy')=='technical-score-v1']
     paired=[t for t in shadows if t not in low]
@@ -142,6 +209,7 @@ def read_window(conn,start,end,threshold=60):
     report['paired_shadows']=summarize([dict(t,symbol='ALL',side='ALL',journal_json=dict(t.get('journal_json') or {},regime='ALL')) for t in paired])
     report['pro_v1_diagnostics']=pro_cohort_diagnostics(paired,'standard-pro-v1')
     report['pro_v2_diagnostics']=pro_cohort_diagnostics(paired,'standard-pro-v2')
+    report['pro_paired_experiments']=experiment_diagnostics(paired)
     return report
 
 

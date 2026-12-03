@@ -1,5 +1,6 @@
 """Read-only worker: discover every 5m, monitor candidates on closed 1m bars."""
 import copy
+from contextlib import nullcontext
 import json
 import logging
 import signal as system_signal
@@ -7,15 +8,18 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed, TimeoutError as FuturesTimeout
-from .binance_client import BinanceClient, BinanceError, DataPending
+from .binance_client import BinanceClient, BinanceError, DataPending, RateLimited
 from .config import Config
 from .engine import evaluate, prefilter_rejections
-from .execution import prepare
+from .execution import prepare, final_pro_checks
+from .exchange_clock import ExchangeClock
+from .pro_experiments import sfp_direction_candidate, sfp_arms, vcp_arms
 from .journal import Journal, SCORE_LOW_COHORT
-from .notifier import format_pro_signal, format_signal, send_telegram
+from .notifier import TelegramRejected, format_pro_signal, format_signal, send_telegram
 from .research import candidate_v3, correlated, regime, v2_shadow_variants
 from .confluence import (detect_confluences, format_confluence_digest,
-                         format_confluence_proximity_digest, nearby_confluence_alerts)
+                         format_confluence_proximity_digest, nearby_confluence_alerts,
+                         fresh_context_price, observable_zones, closed_context_rows)
 from .price_zones import (detect_price_zones, nearby_zone_alert,
                            format_price_zone_digest, current_price)
 from .storage import Cooldowns
@@ -46,6 +50,7 @@ class Runner:
         self.full_bucket=None
         self.exchange={}
         self.clock_offset=0
+        self.exchange_clock=None
         self.last_prune=None
         self.last_report=None
 
@@ -59,8 +64,9 @@ class Runner:
         if now_ms is None:
             now_ms=int(time.time()*1000)
         if cfg.primary_strategy=='standard':
-            sent = self.standard_tick(now_ms)
-            self.standard_maintenance(int(time.time()*1000))
+            tick_deadline=tick_started+max(cfg.scan_budget_seconds+55,100)
+            sent = self.standard_tick(now_ms, tick_deadline=tick_deadline)
+            self.standard_maintenance(self.decision_now(), tick_deadline=tick_deadline)
             log.info('standard_cycle_duration_ms=%d',int((time.monotonic()-tick_started)*1000))
             return sent
         full=now_ms//300000 != self.full_bucket
@@ -251,14 +257,16 @@ class Runner:
                 snap=self.snapshots[sym]
                 tick=snap['tick_size']
                 try:
-                    confluence_alerts.extend(detect_confluences(sym,snap,tick))
+                    confluence_alerts.extend(detect_confluences(sym,snap,tick,asof_ms=now_ms))
                 except Exception as exc:
                     log.warning("confluence_eval_failed symbol=%s kind=%s",sym,type(exc).__name__)
                 try:
-                    zones=detect_price_zones(sym,snap,tick)
+                    zones=detect_price_zones(sym,snap,tick,asof_ms=now_ms)
                     self.level_zones[sym]=zones
-                    if zones:
-                        self.journal.observe_price_zones(sym,zones,current_price(snap),now_ms)
+                    spot=fresh_context_price(snap,now_ms)
+                    if zones and spot is not None:
+                        if not self.cfg.dry_run:
+                            self.journal.observe_price_zones(sym,zones,spot,now_ms)
                         alert=nearby_zone_alert(sym,snap,zones,tick)
                         if alert:
                             level_alerts.append(alert)
@@ -296,20 +304,41 @@ class Runner:
                 log.info('performance_report %s',json.dumps(read_report(self.journal.conn),ensure_ascii=False))
         return sent
 
-    def standard_tick(self, now_ms):
+    def decision_now(self):
+        clock=getattr(self,'exchange_clock',None)
+        return clock.now() if clock is not None else int(time.time()*1000)
+
+    def prepare_at_exchange_time(self, signal, book, decision_ms, quote_bounds=None):
+        if getattr(self,"exchange_clock",None) is not None and book.get("time") is not None:
+            try:
+                if quote_bounds is None:
+                    fresh=self.exchange_clock.quote_fresh(int(book["time"]))
+                else:
+                    low,high=quote_bounds
+                    source=int(book["time"])
+                    fresh=low-source>=-2000 and high-source<=15000
+            except (TypeError,ValueError,OverflowError):
+                return "missing_or_invalid_book"
+            if not fresh:
+                return "stale_quote"
+        return prepare(signal,book,decision_ms,self.cfg)
+
+    def standard_tick(self, now_ms, tick_deadline=None):
         """Bounded collection, global ranking, then a fresh quote before send."""
+        started=time.monotonic()
+        self.exchange_clock=ExchangeClock.measure(self.client)
+        self.clock_offset=self.exchange_clock.offset_ms
+        if abs(self.clock_offset)>30000:
+            raise RuntimeError('exchange_clock_skew')
+        now_ms=self.decision_now()
         bucket=now_ms//300000
         if bucket==self.full_bucket or now_ms%300000>90000:
             self.full_bucket=bucket
             return 0
-        started=time.monotonic()
         pro=enhanced(self.cfg)
         self.exchange=self.client.symbol_info()
-        remote=int(self.client.get('/fapi/v1/time')['serverTime'])
-        if abs(remote-int(time.time()*1000))>30000:
-            raise RuntimeError('exchange_clock_skew')
         symbols=[s for s in self.cfg.symbols if s in self.exchange
-                 and self.exchange[s].get('contractType')=='PERPETUAL']
+                 and self.exchange[s].get('contractType') in ('PERPETUAL', 'TRADIFI_PERPETUAL')]
         if not symbols:
             raise RuntimeError('no_perpetual_symbols')
         # Never reuse a previous scan's failed/missing correlation context.
@@ -329,8 +358,10 @@ class Runner:
         deadline=started+self.cfg.scan_budget_seconds
         workers=getattr(self.cfg,'scan_workers',8) if pro else 3
         pool=ThreadPoolExecutor(max_workers=workers)
+        exposed={p["symbol"] for p in peers+pro_peers+pro_v2_peers}
+        ordered=sorted(wanted,key=lambda s:(s!="BTCUSDT",s not in exposed,s))
         jobs={pool.submit(self.client.scalp_snapshot,s,now_ms,deadline):s
-              for s in sorted(wanted)} if pro else {
+              for s in ordered} if pro else {
               pool.submit(self.client.scalp_snapshot,s,now_ms):s for s in symbols}
         try:
             for future in as_completed(jobs, timeout=max(.1,deadline-time.monotonic())):
@@ -353,8 +384,8 @@ class Runner:
                         if signal.eligible:
                             eligible+=1
                             signal.research=dict(getattr(signal,'research',{}),
-                                snapshot_completed_ms=int(time.time()*1000),
-                                evaluation_completed_ms=int(time.time()*1000))
+                                snapshot_completed_ms=self.decision_now(),
+                                evaluation_completed_ms=self.decision_now())
                             candidates.append(signal)
                 except Exception as exc:
                     failures.append(sym)
@@ -373,6 +404,10 @@ class Runner:
             self.journal.record_standard_scan(bucket*300000,dict(symbols=len(symbols),assessed=assessed,
                 eligible=eligible,delivered=0,failed=len(failures),reasons=reasons,
                 duration_ms=int((time.monotonic()-started)*1000),decisions=[],ranking=[]))
+            if getattr(self.client,"_blocked_until",0)>time.monotonic():
+                raise RateLimited("exchange_rate_limit_cooldown")
+            if hasattr(self.client,"budget") and self.client.budget.snapshot()["weight_last_60s"]>=self.client.budget.limit-40:
+                raise RateLimited("local_request_budget")
             raise RuntimeError('all_standard_snapshots_failed')
         # Quote validation/cost scoring is done for the entire collected set.
         # No candidate is sent during asynchronous arrival processing.
@@ -390,7 +425,7 @@ class Runner:
         for signal in candidates:
             if pro:
                 book=fresh_books.get(signal.symbol,{})
-                reason=prepare(signal,book,int(time.time()*1000),self.cfg)
+                reason=self.prepare_at_exchange_time(signal,book,self.decision_now())
                 if not reason:
                     self.snapshots[signal.symbol]['book']=book
                 if reason:
@@ -398,28 +433,115 @@ class Runner:
                     continue
                 rank(signal,self.snapshots[signal.symbol],self.snapshots,peers,self.cfg)
             ready.append(signal)
+        # Collect both selectors before freezing the common executable quote.
+        pro_batches=[]
+        selector_started=time.monotonic()
+        # Separate budget for post-collection context REST work. The original
+        # scan budget applies to collection; quote/DB/Telegram remain separate.
+        selector_deadline=selector_started+25
+        if tick_deadline is not None:
+            selector_deadline=min(selector_deadline, tick_deadline)
+        scope=getattr(self.client,"deadline_scope",lambda deadline:nullcontext())
+        with scope(selector_deadline):
+            if pro_shadow_enabled or pro_v2_enabled:
+                self._prefetch_pro_context(symbols, now_ms, need_htf=pro_v2_enabled, deadline=selector_deadline)
+            premium_map=None
+            if (pro_shadow_enabled or pro_v2_enabled) and hasattr(self.client,'premium_index_map'):
+                try:
+                    premium_map=self.client.premium_index_map(now_ms)
+                except Exception:
+                    premium_map={}
+                    log.warning('pro_premium_index_unavailable')
+            if pro_shadow_enabled:
+                pro_batches.append(self.run_pro_shadows(symbols,fresh_books,pro_peers,now_ms,collect_only=True,
+                                                        premium_map=premium_map))
+            if pro_v2_enabled:
+                pro_batches.append(self.run_pro_v2_shadows(symbols,fresh_books,pro_v2_peers,now_ms,collect_only=True,
+                                                           context_deadline=selector_deadline,
+                                                           premium_map=premium_map))
+        selector_ms=int((time.monotonic()-selector_started)*1000)
+        final_started=time.monotonic()
+        if pro_batches:
+            self.finalize_pro_batches(pro_batches)
+        final_ms=int((time.monotonic()-final_started)*1000)
         delivered=self.deliver(ready,'primary',now_ms)
-        if pro_shadow_enabled:
-            self.run_pro_shadows(symbols,fresh_books,pro_peers,now_ms)
-        if pro_v2_enabled:
-            self.run_pro_v2_shadows(symbols,fresh_books,pro_v2_peers,now_ms)
         self.full_bucket=bucket
         duration=int((time.monotonic()-started)*1000)
         metrics=dict(symbols=len(symbols),assessed=assessed,eligible=eligible,
             delivered=delivered,failed=len(failures),duration_ms=duration,reasons=reasons,
+            selector_ms=selector_ms,final_quote_record_notify_ms=final_ms,
             decisions=self.standard_decisions,
             ranking=[dict(symbol=s.symbol,side=s.side,strategy=s.strategy_version,
                           score=getattr(s,'quality_score',s.score),
                           regime=(getattr(s,'journal',{}) or {}).get('regime'))
                      for s in sorted(ready,key=lambda s:-getattr(s,'quality_score',s.score))])
+        from .portfolio_risk import risk_report
+        try:
+            risk_inputs,risk_truncated=self.journal.risk_inputs()
+            metrics["paper_portfolio_risk"]=risk_report(
+                risk_inputs,self.snapshots,now_ms,getattr(self.cfg,"pro_correlation_threshold",.75))
+            metrics["paper_portfolio_risk"]["input_truncated"]=risk_truncated
+        except (ValueError,TypeError,KeyError,ArithmeticError) as exc:
+            metrics["paper_portfolio_risk"]={"available":False,"reason":type(exc).__name__}
+            log.warning("paper_risk_diagnostics_unavailable kind=%s",type(exc).__name__)
+        if hasattr(self.client,"budget"):
+            metrics["api_budget"]=self.client.budget.snapshot()
         self.journal.record_standard_scan(bucket*300000,metrics)
         log.info('standard_scan_finished symbols=%d assessed=%d eligible=%d delivered=%d failed=%d duration_ms=%d reasons=%s',
                  len(symbols),assessed,eligible,delivered,len(failures),duration,json.dumps(reasons,sort_keys=True))
         if pro:
-            self.proximity_context_tick(symbols,now_ms)
+            context_started=time.monotonic()
+            ctx_deadline=context_started+15
+            if tick_deadline is not None:
+                ctx_deadline=min(ctx_deadline, tick_deadline)
+            if ctx_deadline > context_started:
+                with scope(ctx_deadline):
+                    self.proximity_context_tick(symbols,now_ms)
+            log.info("proximity_context_duration_ms=%d",int((time.monotonic()-context_started)*1000))
         else:
             self.long_context_tick(symbols,now_ms)
         return delivered
+
+    def _prefetch_pro_context(self, symbols, now_ms, need_htf=False, deadline=None):
+        """Parallelize uncached 1h/4h/1d context fetches under the selector deadline."""
+        tasks=[]
+        has_1h=hasattr(self.client,'hourly_candles')
+        has_htf=need_htf and hasattr(self.client,'context_candles')
+        for sym in symbols:
+            snap=self.snapshots.get(sym)
+            if not snap or sym not in self.exchange:
+                continue
+            if has_1h and '1h' not in snap:
+                tasks.append((sym,'1h'))
+            if has_htf:
+                for tf in ('4h','1d'):
+                    if tf not in snap:
+                        tasks.append((sym,tf))
+        if not tasks:
+            return
+        scope=getattr(self.client,"deadline_scope",lambda dl:nullcontext())
+        def fetch(sym, tf):
+            with scope(deadline):
+                if tf=='1h':
+                    return self.client.hourly_candles(sym,now_ms)
+                return self.client.context_candles(sym,tf,now_ms)
+        workers=max(1,getattr(self.cfg,'scan_workers',8))
+        pool=ThreadPoolExecutor(max_workers=workers)
+        jobs={pool.submit(fetch,sym,tf):(sym,tf) for sym,tf in tasks}
+        try:
+            timeout=(max(0.1,deadline-time.monotonic()) if deadline is not None else None)
+            for future in as_completed(jobs, timeout=timeout):
+                sym,tf=jobs[future]
+                try:
+                    self.snapshots[sym][tf]=future.result()
+                except Exception:
+                    self.snapshots[sym][tf]=[]
+        except FuturesTimeout:
+            for future,(sym,tf) in jobs.items():
+                if not future.done():
+                    future.cancel()
+        finally:
+            pool.shutdown(wait=False,cancel_futures=True)
 
     def standard_decision(self, signal, now_ms, reason):
         if hasattr(self,'standard_decisions'):
@@ -428,15 +550,26 @@ class Runner:
                 quality_score=getattr(signal,'quality_score',None)))
         self.journal.decision(signal,'primary',now_ms,reason)
 
-    def run_pro_shadows(self, symbols, fresh_books, pro_peers, now_ms):
+    def run_pro_shadows(self, symbols, fresh_books, pro_peers, now_ms, collect_only=False, premium_map=None):
         """Evaluate and paper-record the improved shadow cohort independently of primary delivery."""
+        from .standard_shadow_pro_v2 import funding_schedule_metadata
         btc=self.snapshots.get('BTCUSDT')
+        if premium_map is None:
+            premium_map={}
+            if hasattr(self.client,'premium_index_map'):
+                try:
+                    premium_map=self.client.premium_index_map(now_ms)
+                except Exception:
+                    log.warning('pro_v1_premium_index_unavailable')
         assessed=eligible=recorded=0
         reasons={}
         ready=[]
+        scan_ms=now_ms//300000*300000
         for sym in symbols:
             snap=self.snapshots.get(sym)
             if not snap or sym not in self.exchange:
+                self.journal.opportunity(PRO_COHORT,sym,scan_ms,"prefilter","missing_snapshot",
+                                         observed_ms=self.decision_now())
                 continue
             if '1h' not in snap and hasattr(self.client,'hourly_candles'):
                 try:
@@ -448,67 +581,175 @@ class Runner:
                 signals,prefilter=assess_pro(sym,snap,tick,btc,self.cfg)
             except Exception as exc:
                 reasons['pro_eval_error']=reasons.get('pro_eval_error',0)+1
+                self.journal.opportunity(PRO_COHORT,sym,scan_ms,"prefilter","selector_error",
+                                         observed_ms=self.decision_now(),details={"error_kind":type(exc).__name__})
                 log.warning('pro_shadow_eval_failed symbol=%s kind=%s',sym,type(exc).__name__)
                 continue
+            if prefilter:
+                self.journal.opportunity(PRO_COHORT,sym,scan_ms,"prefilter","selector_prefilter",
+                                         observed_ms=self.decision_now(),details={"reasons":list(prefilter)})
             for reason in prefilter:
                 reasons[reason]=reasons.get(reason,0)+1
+            funding_meta=funding_schedule_metadata(premium_map.get(sym))
             for sig in signals:
                 assessed+=1
+                if funding_meta:
+                    sig.research.update(funding_meta)
                 for name,passed in sig.checks.items():
                     if not passed:
                         reasons[name]=reasons.get(name,0)+1
+                self.journal.opportunity(PRO_COHORT,sym,scan_ms,"assessment",
+                    "eligible" if sig.eligible else "checks_failed",sig,self.decision_now())
                 if not sig.eligible:
                     continue
                 eligible+=1
-                book=fresh_books.get(sym) or snap.get('book',{})
-                decision_ms=int(time.time()*1000)
-                reason=prepare(sig,book,decision_ms,self.cfg)
+                ready.append(sig)
+        batch=(PRO_COHORT,ready,pro_peers,reasons,assessed,eligible,scan_ms,None)
+        if collect_only:
+            return batch
+        self.finalize_pro_batches([batch])
+
+    def record_pro_batch(self, batch, fresh_books, decision_ms, quote_bounds):
+        from .execution_paths import VERSION as PATH_VERSION
+        if len(batch)==8:
+            cohort, candidates, peers, reasons, assessed, eligible, scan_ms, zones_by_symbol = batch
+        else:
+            cohort, candidates, peers, reasons, assessed, eligible, scan_ms = batch
+            zones_by_symbol = None
+        ready=[]
+        recorded=0
+        for sig in candidates:
+            snap=self.snapshots[sig.symbol]
+            book=fresh_books.get(sig.symbol) or (snap.get('book',{}) if cohort==PRO_COHORT else {})
+            reason=self.prepare_at_exchange_time(sig,book,decision_ms,quote_bounds)
+            if reason:
+                reasons[reason]=reasons.get(reason,0)+1
+                self.journal.opportunity(cohort,sig.symbol,scan_ms,"execution",reason,sig,decision_ms)
+                continue
+            if cohort!=PRO_COHORT:
+                zones=(zones_by_symbol or {}).get(sig.symbol,[])
+                reason=final_pro_checks(sig,snap,zones,self.cfg)
                 if reason:
                     reasons[reason]=reasons.get(reason,0)+1
+                    self.journal.opportunity(cohort,sig.symbol,scan_ms,"execution",reason,sig,decision_ms)
                     continue
-                snap['book']=book
-                rank(sig,snap,self.snapshots,pro_peers,self.cfg)
+            snap['book']=book
+            family={"pro-sfp-reclaim":"SFP","pro-sfp-v2":"SFP",
+                    "pro-vcp-trend":"VCP","pro-vcp-v2":"VCP"}.get(sig.strategy_version)
+            # Pair like-for-like setups from the same closed trigger and
+            # common quote. Unknown strategies retain their own setup ID.
+            pair_id=(f"{sig.symbol}:{sig.side}:{family}:{sig.snapshot_ts}"
+                     if family else sig.setup_id)
+            sig.journal.update(common_decision_ms=decision_ms,
+                               paired_opportunity_id=pair_id,
+                               quote_source_ms=int(book['time']),
+                               quote_age_upper_ms=quote_bounds[1]-int(book['time']))
+            if cohort==PRO_COHORT:
+                rank(sig,snap,self.snapshots,peers,self.cfg)
+            else:
+                rank_pro_v2(sig,self.cfg)
+            self.journal.opportunity(cohort,sig.symbol,scan_ms,"execution","executable",sig,decision_ms,
+                                     {"entry":sig.entry,"stop":sig.stop,"quote_source_ms":int(book['time'])})
+            if cohort==PRO_V2_COHORT and getattr(self.cfg,"pro_paired_experiments_enabled",False):
+                self.journal.record_experiment_arms(sfp_arms(sig,decision_ms),decision_ms,scan_ms)
+            if not getattr(sig,"experiment_only",False):
                 ready.append(sig)
-        for sig,block_reason in select_pro_candidates(ready,pro_peers,self.snapshots,self.cfg.pro_correlation_threshold):
+        notifications=[]
+        for sig,block_reason in select_pro_candidates(ready,peers,self.snapshots,self.cfg.pro_correlation_threshold):
             if block_reason:
                 reasons[block_reason]=reasons.get(block_reason,0)+1
+                self.journal.opportunity(cohort,sig.symbol,scan_ms,"selection",block_reason,sig,decision_ms)
                 continue
-            decision_ms=int(time.time()*1000)
-            if not self.journal.claim(PRO_COHORT,sig,decision_ms):
-                reasons['pro_setup_already_used']=reasons.get('pro_setup_already_used',0)+1
-                continue
-            sig.journal.update(shadow_only=True,notification_policy='pro-shadow-v1')
-            self.journal.add_shadow(PRO_COHORT,sig,decision_ms)
-            recorded+=1
             tg_cohort=getattr(self.cfg,'pro_telegram_cohort','standard-pro-v2')
-            if getattr(self.cfg,'pro_telegram_enabled',False) and tg_cohort in (PRO_COHORT,'both') and not self.cfg.dry_run:
-                try:
-                    send_telegram(self.cfg.telegram_token,self.cfg.telegram_chat_id,
-                                  format_pro_signal(sig,self.cfg.timezone))
-                except Exception as exc:
-                    log.warning('pro_shadow_telegram_failed cohort=%s symbol=%s kind=%s',PRO_COHORT,sig.symbol,type(exc).__name__)
+            notify=bool(getattr(self.cfg,'pro_telegram_enabled',False)
+                        and tg_cohort in (cohort,'both') and not self.cfg.dry_run)
+            sig.journal.update(shadow_only=True,notification_policy='pro-shadow-v1' if cohort==PRO_COHORT else 'pro-shadow-v2')
+            exec_ver=(PATH_VERSION if cohort==PRO_V2_COHORT
+                      and getattr(self.cfg,'pro_v2_path_engine_enabled',False)
+                      and sig.journal.get("entry_mode") in ("passive_limit","market_delayed_proxy")
+                      else None)
+            if not self.journal.record_pro_idea(cohort,sig,decision_ms,notify=notify,scan_ms=scan_ms,
+                                                execution_version=exec_ver):
+                reasons['pro_setup_already_used']=reasons.get('pro_setup_already_used',0)+1
+                self.journal.opportunity(cohort,sig.symbol,scan_ms,"selection","pro_setup_already_used",sig,decision_ms)
+                continue
+            if getattr(self.cfg,'pro_path_shadow_enabled',False):
+                self.journal.add_path_shadow(cohort,sig,decision_ms)
+                if cohort==PRO_COHORT:
+                    cq=copy.deepcopy(sig)
+                    if final_pro_checks(cq,self.snapshots[sig.symbol],[],self.cfg) is None:
+                        cq.journal.update(shadow_only=True,parent_cohort=PRO_COHORT,
+                                          parent_setup=sig.setup_id,paired_comparison=True,
+                                          notification_policy="silent-pro-v1-cq-v3")
+                        self.journal.record_pro_idea("standard-pro-v1-cq-v3",cq,decision_ms,
+                                                     notify=False,scan_ms=scan_ms)
+            if cohort==PRO_V2_COHORT and getattr(self.cfg,"pro_paired_experiments_enabled",False):
+                self.journal.record_experiment_arms(vcp_arms(sig,decision_ms,self.cfg),decision_ms,scan_ms)
+            recorded+=1
+            if notify:
+                notifications.append((cohort,sig))
             log.info('pro_shadow_recorded cohort=%s symbol=%s side=%s setup=%s quality=%.2f cost_r=%.3f regime=%s',
-                     PRO_COHORT,sig.symbol,sig.side,sig.strategy_version,
+                     cohort,sig.symbol,sig.side,sig.strategy_version,
                      getattr(sig,'quality_score',0.0),sig.journal.get('estimated_cost_r',0.0),
                      sig.journal.get('regime','?'))
         log.info('pro_shadow_scan cohort=%s assessed=%d eligible=%d ready=%d recorded=%d reasons=%s',
-                 PRO_COHORT,assessed,eligible,len(ready),recorded,json.dumps(reasons,sort_keys=True))
+                 cohort,assessed,eligible,len(ready),recorded,json.dumps(reasons,sort_keys=True))
+        return notifications
 
-    def run_pro_v2_shadows(self, symbols, fresh_books, pro_v2_peers, now_ms):
+    def finalize_pro_batches(self, batches):
+        """One exchange-time quote snapshot for both cohorts; Telegram is downstream."""
+        if not any(batch[1] for batch in batches):
+            return
+        try:
+            books=self.client.get('/fapi/v1/ticker/bookTicker')
+            fresh_books={b['symbol']:b for b in books} if isinstance(books,list) else {}
+        except BinanceError:
+            fresh_books={}
+            log.warning('pro_common_quotes_unavailable')
+        clock=getattr(self,'exchange_clock',None)
+        decision_ms,upper=clock.bounds() if clock is not None else (self.decision_now(),)*2
+        notifications=[]
+        for batch in batches:
+            notifications.extend(self.record_pro_batch(batch,fresh_books,decision_ms,(decision_ms,upper)))
+        for cohort,sig in notifications:
+            if not self.journal.pro_notification_transition(cohort,sig,"attempting",self.decision_now()):
+                continue
+            try:
+                send_telegram(self.cfg.telegram_token,self.cfg.telegram_chat_id,
+                              format_pro_signal(sig,self.cfg.timezone))
+            except Exception as exc:
+                status="failed" if isinstance(exc,TelegramRejected) else "uncertain"
+                self.journal.pro_notification_transition(cohort,sig,status,self.decision_now())
+                log.warning('pro_shadow_telegram_%s cohort=%s symbol=%s kind=%s',status,cohort,sig.symbol,type(exc).__name__)
+            else:
+                self.journal.pro_notification_transition(cohort,sig,"sent",self.decision_now())
+
+    def run_pro_v2_shadows(self, symbols, fresh_books, pro_v2_peers, now_ms, collect_only=False,
+                           context_deadline=None, premium_map=None):
         """Evaluate and paper-record standard-pro-v2 in parallel with v1."""
         btc=self.snapshots.get('BTCUSDT')
-        premium_map={}
-        if hasattr(self.client,'premium_index_map'):
-            try:
-                premium_map=self.client.premium_index_map(now_ms)
-            except Exception:
-                log.warning('pro_v2_premium_index_unavailable')
+        if premium_map is None:
+            premium_map={}
+            if hasattr(self.client,'premium_index_map'):
+                try:
+                    premium_map=self.client.premium_index_map(now_ms)
+                except Exception:
+                    log.warning('pro_v2_premium_index_unavailable')
         assessed=eligible=recorded=0
         reasons={}
         ready=[]
+        zones_by_symbol={}
+        scan_ms=now_ms//300000*300000
         for sym in symbols:
+            if context_deadline is not None and time.monotonic()>=context_deadline:
+                reasons["pro2_context_budget"]=reasons.get("pro2_context_budget",0)+1
+                self.journal.opportunity(PRO_V2_COHORT,sym,scan_ms,"prefilter","pro2_context_budget",
+                                         observed_ms=self.decision_now())
+                continue
             snap=self.snapshots.get(sym)
             if not snap or sym not in self.exchange:
+                self.journal.opportunity(PRO_V2_COHORT,sym,scan_ms,"prefilter","missing_snapshot",
+                                         observed_ms=self.decision_now())
                 continue
             if '1h' not in snap and hasattr(self.client,'hourly_candles'):
                 try:
@@ -523,15 +764,23 @@ class Runner:
                         except Exception:
                             snap[tf]=[]
             tick=next(f['tickSize'] for f in self.exchange[sym]['filters'] if f['filterType']=='PRICE_FILTER')
-            zones=detect_confluences(sym,snap,tick,timeframes=('4h','1d'),max_age=24,max_distance_atr=None)
+            zones=detect_confluences(sym,snap,tick,timeframes=('4h','1d'),max_age=24,max_distance_atr=None,
+                                     asof_ms=snap.get("asof_ms",now_ms))
+            zones_by_symbol[sym]=zones
             try:
                 signals,prefilter=assess_pro_v2(sym,snap,tick,btc,self.cfg,
                                                 premium_info=premium_map.get(sym),
-                                                confluence_zones=zones)
+                                                confluence_zones=zones,
+                                                context_decision_ms=self.decision_now())
             except Exception as exc:
                 reasons['pro2_eval_error']=reasons.get('pro2_eval_error',0)+1
+                self.journal.opportunity(PRO_V2_COHORT,sym,scan_ms,"prefilter","selector_error",
+                                         observed_ms=self.decision_now(),details={"error_kind":type(exc).__name__})
                 log.warning('pro_v2_eval_failed symbol=%s kind=%s',sym,type(exc).__name__)
                 continue
+            if prefilter:
+                self.journal.opportunity(PRO_V2_COHORT,sym,scan_ms,"prefilter","selector_prefilter",
+                                         observed_ms=self.decision_now(),details={"reasons":list(prefilter)})
             for reason in prefilter:
                 reasons[reason]=reasons.get(reason,0)+1
             for sig in signals:
@@ -539,84 +788,126 @@ class Runner:
                 for name,passed in sig.checks.items():
                     if not passed:
                         reasons[name]=reasons.get(name,0)+1
-                if not sig.eligible:
+                self.journal.opportunity(PRO_V2_COHORT,sym,scan_ms,"assessment",
+                    "eligible" if sig.eligible else "checks_failed",sig,self.decision_now())
+                research_only=(not sig.eligible and getattr(self.cfg,"pro_paired_experiments_enabled",False)
+                               and sfp_direction_candidate(sig))
+                if not sig.eligible and not research_only:
                     continue
-                eligible+=1
+                if research_only:
+                    sig.experiment_only=True
+                else:
+                    eligible+=1
                 stop_cd=getattr(self.cfg,'pro_stop_cooldown_minutes',75)
                 if not self.journal.stop_cooldown_ok(PRO_V2_COHORT,sym,sig.side,stop_cd,now_ms):
                     reasons['pro2_stop_cooldown']=reasons.get('pro2_stop_cooldown',0)+1
+                    self.journal.opportunity(PRO_V2_COHORT,sym,scan_ms,"selection","pro2_stop_cooldown",
+                                             sig,self.decision_now())
                     continue
-                book=fresh_books.get(sym) or snap.get('book',{})
-                decision_ms=int(time.time()*1000)
-                reason=prepare(sig,book,decision_ms,self.cfg)
-                if reason:
-                    reasons[reason]=reasons.get(reason,0)+1
-                    continue
-                snap['book']=book
-                rank_pro_v2(sig,self.cfg)
                 ready.append(sig)
-        tg_cohort=getattr(self.cfg,'pro_telegram_cohort','standard-pro-v2')
-        for sig,block_reason in select_pro_candidates(ready,pro_v2_peers,self.snapshots,self.cfg.pro_correlation_threshold):
-            if block_reason:
-                reasons[block_reason]=reasons.get(block_reason,0)+1
-                continue
-            decision_ms=int(time.time()*1000)
-            if not self.journal.claim(PRO_V2_COHORT,sig,decision_ms):
-                reasons['pro2_setup_already_used']=reasons.get('pro2_setup_already_used',0)+1
-                continue
-            sig.journal.update(shadow_only=True,notification_policy='pro-shadow-v2')
-            self.journal.add_shadow(PRO_V2_COHORT,sig,decision_ms)
-            recorded+=1
-            if getattr(self.cfg,'pro_telegram_enabled',False) and tg_cohort in (PRO_V2_COHORT,'both') and not self.cfg.dry_run:
-                try:
-                    send_telegram(self.cfg.telegram_token,self.cfg.telegram_chat_id,
-                                  format_pro_signal(sig,self.cfg.timezone))
-                except Exception as exc:
-                    log.warning('pro_shadow_telegram_failed cohort=%s symbol=%s kind=%s',PRO_V2_COHORT,sig.symbol,type(exc).__name__)
-            log.info('pro_shadow_recorded cohort=%s symbol=%s side=%s setup=%s quality=%.2f cost_r=%.3f regime=%s rs_bps=%.1f mtf=%s session=%s',
-                     PRO_V2_COHORT,sig.symbol,sig.side,sig.strategy_version,
-                     getattr(sig,'quality_score',0.0),sig.journal.get('estimated_cost_r',0.0),
-                     sig.journal.get('regime','?'),sig.journal.get('rs_vs_btc_bps',0.0),
-                     sig.journal.get('mtf_confluence','neutral'),sig.journal.get('session','?'))
-        log.info('pro_shadow_scan cohort=%s assessed=%d eligible=%d ready=%d recorded=%d reasons=%s',
-                 PRO_V2_COHORT,assessed,eligible,len(ready),recorded,json.dumps(reasons,sort_keys=True))
+        batch=(PRO_V2_COHORT,ready,pro_v2_peers,reasons,assessed,eligible,scan_ms,zones_by_symbol)
+        if collect_only:
+            return batch
+        self.finalize_pro_batches([batch])
 
-    def standard_maintenance(self,now_ms):
+    def standard_maintenance(self,now_ms,tick_deadline=None):
         if self.cfg.dry_run:
             return
-        track_signals(self.cfg.database_url,self.client,now_ms=now_ms,initialize=False)
-        self.journal.settle_primary(self.client,now_ms)
-        self.journal.track_shadows(self.client,now_ms)
-        from .forward_report import maintain_reports
-        maintain_reports(self,now_ms)
+        if tick_deadline is None:
+            tick_deadline=time.monotonic()+90.0
+        scope=getattr(self.client,"deadline_scope",lambda dl:nullcontext())
+        def remaining():
+            return max(0.0, tick_deadline - time.monotonic())
+        b=min(40.0, remaining())
+        if b>=2.0:
+            with scope(time.monotonic()+b):
+                track_signals(self.cfg.database_url,self.client,now_ms=now_ms,initialize=False,budget_seconds=b)
+        b=min(20.0, remaining())
+        if b>=2.0:
+            with scope(time.monotonic()+b):
+                self.journal.settle_primary(self.client,now_ms,budget_seconds=b)
+        b=min(30.0, remaining())
+        if b>=2.0:
+            with scope(time.monotonic()+b):
+                self.journal.track_shadows(self.client,now_ms,budget_seconds=b)
+        if remaining()>0:
+            from .forward_report import maintain_reports
+            maintain_reports(self,now_ms)
 
     def proximity_context_tick(self, symbols, now_ms):
         """Alert in advance when live price approaches a 4h or 1d confluence zone."""
         if not hasattr(self.client, 'context_candles'):
             return 0
         alerts = []
+        # Refresh the executable context quote once for all symbols; do not
+        # rearm a zone from a stale candle or pre-scan book.
+        try:
+            books=self.client.get("/fapi/v1/ticker/bookTicker")
+            fresh_books={b["symbol"]:b for b in books} if isinstance(books,list) else {}
+        except Exception as exc:
+            log.warning("htf_proximity_quotes_unavailable kind=%s",type(exc).__name__)
+            return 0
+        observed= self.decision_now() if getattr(self,"exchange_clock",None) is not None else now_ms
+        observed_zones=0
+        stale_quotes=0
+        missing_history=0
         for sym in symbols:
             snap = self.snapshots.get(sym)
             if not snap or sym not in self.exchange:
                 continue
             tick = next(f['tickSize'] for f in self.exchange[sym]['filters'] if f['filterType'] == 'PRICE_FILTER')
             ctx_snap = dict(snap)
+            ctx_snap["book"]=fresh_books.get(sym,{})
+            spot=fresh_context_price(ctx_snap,observed)
+            if spot is None:
+                stale_quotes+=1
+                continue
             for tf in ('4h', '1d'):
                 if tf not in ctx_snap:
                     try:
                         ctx_snap[tf] = self.client.context_candles(sym, tf, now_ms)
                     except Exception:
                         ctx_snap[tf] = []
-            found = nearby_confluence_alerts(sym, ctx_snap, tick, timeframes=('4h', '1d'))
+            for tf in ("4h","1d"):
+                valid=closed_context_rows(ctx_snap.get(tf,[]),tf,observed)
+                if not valid:
+                    missing_history+=1
+                ctx_snap[tf]=valid
+            zones=detect_confluences(sym,ctx_snap,tick,max_age=24,max_distance_atr=None,asof_ms=observed)
+            if zones and "1h" not in ctx_snap and hasattr(self.client,"hourly_candles"):
+                try:
+                    ctx_snap["1h"]=self.client.hourly_candles(sym,observed)
+                except Exception:
+                    ctx_snap["1h"]=[]
+            if zones:
+                levels=detect_price_zones(sym,ctx_snap,tick,asof_ms=observed)
+                for zone in zones:
+                    # Add existing structural sources as context only; no
+                    # extra notifications and no change to the divergence ID.
+                    zone["structural_sources"]=sorted({source
+                        for level in levels
+                        if level["low"]<=zone["zone_high"] and level["high"]>=zone["zone_low"]
+                        for source in level["sources"]})
+                    zone["structural_history_complete"]=dict(
+                        fib_1h=bool(closed_context_rows(ctx_snap.get("1h",[]),"1h",observed,300)),
+                        fib_4h=len(ctx_snap["4h"])>=300,
+                        sma_200d=len(ctx_snap["1d"])>=200)
+            all_zones=observable_zones(zones)
+            observed_zones+=len(all_zones)
+            # Crucial: observe distant zones as well as near zones.
+            if all_zones and not self.cfg.dry_run:
+                self.journal.observe_price_zones(sym,all_zones,spot,observed)
+            found=nearby_confluence_alerts(sym,ctx_snap,tick,zones=zones,price=spot,asof_ms=observed)
             if found:
-                spot = found[0]['price']
-                self.journal.observe_price_zones(sym, found, spot, now_ms)
+                found.sort(key=lambda a: (a["distance"], 0 if a["timeframe"] == "1d" else 1))
                 for alert in found:
                     if self.cfg.dry_run:
                         log.info('DRY_RUN proximity_confluence symbol=%s tf=%s role=%s dist=%.6g',
                                  sym, alert['timeframe'], alert['role'], alert['distance'])
-                    elif self.journal.claim_price_zone(alert, now_ms):
+                    elif self.journal.claim_price_zone(alert, observed):
                         alerts.append(alert)
+        log.info("htf_proximity_observed zones=%d stale_quotes=%d missing_history=%d claimed=%d",
+                 observed_zones,stale_quotes,missing_history,len(alerts))
         if not alerts:
             return 0
         sent = 0
@@ -653,7 +944,10 @@ class Runner:
                         rows=future.result()
                         tick=next(f['tickSize'] for f in self.exchange[sym]['filters']
                                   if f['filterType']=='PRICE_FILTER')
-                        alerts.extend(detect_confluences(sym,{tf:rows},tick,timeframes=(tf,)))
+                        if not closed_context_rows(rows,tf,now_ms):
+                            failed+=1
+                            continue
+                        alerts.extend(detect_confluences(sym,{tf:rows},tick,timeframes=(tf,),asof_ms=now_ms))
                     except Exception as exc:
                         failed+=1
                         log.warning('confluence_data_failed symbol=%s timeframe=%s reason=%s',
@@ -771,7 +1065,7 @@ class Runner:
                 self.standard_decision(s,stamp,reason)
             else:
                 self.journal.decision(s,cohort,stamp,reason)
-        delivery_started_ms=int(time.time()*1000)
+        delivery_started_ms=self.decision_now()
         if cohort=='primary' and getattr(cfg,'primary_notifications_paused',False):
             for candidate in signals:
                 record_decision(candidate,delivery_started_ms,'primary_paused')
@@ -815,8 +1109,8 @@ class Runner:
             quote_started=time.monotonic()
             book=self.client.get('/fapi/v1/ticker/bookTicker',symbol=s.symbol)
             quote_fetch_ms=int((time.monotonic()-quote_started)*1000)
-            decision=int(time.time()*1000)
-            reason=prepare(s,book,decision,cfg)
+            decision=self.decision_now()
+            reason=self.prepare_at_exchange_time(s,book,decision)
             log.info("delivery_latency cohort=%s symbol=%s side=%s candle_age_ms=%d result=%s",
                      cohort,s.symbol,s.side,decision-(s.snapshot_ts+getattr(s,'timeframe_ms',60000)),reason or "ready")
             if cohort=='primary':
@@ -857,7 +1151,7 @@ class Runner:
             if cohort=='primary' and not cfg.dry_run:
                 try:
                     send_telegram(cfg.telegram_token,cfg.telegram_chat_id,format_signal(s,cfg.timezone))
-                    paired_stamp=int(time.time()*1000)
+                    paired_stamp=self.decision_now()
                     self.storage.mark_sent(s.symbol,s.side,signal=s,sent_at_ms=paired_stamp)
                     self.journal.delivery(cohort,s,'sent')
                 except Exception:
@@ -893,6 +1187,9 @@ def main():
     try:
         if not runner.journal.lock():
             raise RuntimeError('another_worker_holds_lock')
+        recovered=runner.journal.recover_pro_notification_intents(int(time.time()*1000))
+        if recovered:
+            log.warning('pro_notification_intents_recovered count=%d',recovered)
         log.info('worker_started primary=%s shadow=%s continuous=%s symbols=%d',
                  cfg.primary_strategy,cfg.shadow_enabled,cfg.continuous,len(cfg.symbols))
         if cfg.primary_strategy=='standard':
@@ -908,6 +1205,12 @@ def main():
             try:
                 runner.tick()
                 failures=0
+            except RateLimited as exc:
+                # A restart would erase the exchange cooldown and worsen the ban.
+                failures=0
+                log.warning('tick_deferred_rate_limit reason=%s',str(exc))
+                if not cfg.continuous:
+                    raise
             except Exception as exc:
                 failures+=1
                 log.error('tick_failed kind=%s consecutive=%d',type(exc).__name__,failures)

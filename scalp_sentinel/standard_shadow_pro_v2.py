@@ -17,6 +17,36 @@ from .standard_shadow_pro import (
 PRO_V2_COHORT = "standard-pro-v2"
 
 
+def funding_schedule_metadata(premium_info):
+    """Extract observed funding schedule metadata without altering selection gates."""
+    if not premium_info or premium_info.get("next_funding_time_ms") is None:
+        return {}
+    try:
+        next_ts = int(premium_info["next_funding_time_ms"])
+    except (TypeError, ValueError, OverflowError):
+        return {}
+    if next_ts <= 0:
+        return {}
+    meta = {
+        "funding_schedule_observed_ms": premium_info.get("premium_observed_ms"),
+        "funding_next_time_ms": next_ts,
+        "funding_expected_times": [next_ts],
+    }
+    if premium_info.get("funding_interval_hours") is not None:
+        try:
+            interval = int(premium_info["funding_interval_hours"])
+            if 1 <= interval <= 24:
+                meta["funding_interval_hours"] = interval
+        except (TypeError, ValueError, OverflowError):
+            pass
+    if premium_info.get("funding_info_observed_ms") is not None:
+        try:
+            meta["funding_info_observed_ms"] = int(premium_info["funding_info_observed_ms"])
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return meta
+
+
 def session_bucket(ts_ms):
     """Classify UTC timestamp into liquidity session buckets."""
     dt = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
@@ -141,8 +171,16 @@ def _build_v2_signal(symbol, side, strategy, five, a5, rvol, spread, tick, stop_
 
 
 def assess_pro_v2(symbol, snapshot, tick_size, btc_snapshot, cfg,
-                  premium_info=None, confluence_zones=None):
+                  premium_info=None, confluence_zones=None, context_decision_ms=None):
     """Evaluate professional v2 shadow setups (pro-sfp-v2 and pro-vcp-v2)."""
+    strict=getattr(cfg,"pro_strict_context_enabled",False)
+    context={}
+    if strict:
+        from .pro_context import validate_context
+        reasons,context=validate_context(symbol,snapshot,btc_snapshot,premium_info,
+                                         confluence_zones,context_decision_ms)
+        if reasons:
+            return [],reasons
     if snapshot.get("asof_ms") is not None:
         now = snapshot["asof_ms"]
         for tf, duration in (("5m", 300000), ("15m", 900000)):
@@ -204,11 +242,12 @@ def assess_pro_v2(symbol, snapshot, tick_size, btc_snapshot, cfg,
 
     prior_ranges = sorted(b.h - b.l for b in five[-9:-1])
     median_prior_range = (prior_ranges[3] + prior_ranges[4]) / 2
-    dvwap, dvwap_std = _daily_vwap(snapshot)
+    dvwap, dvwap_std = (context['vwap'],context['vwap_std']) if strict else _daily_vwap(snapshot)
     vwap_z = (last5.c - dvwap) / dvwap_std if dvwap is not None and dvwap_std > 0 else 0.0
     rs_bps = 0.0 if symbol == "BTCUSDT" else rs_vs_btc_bps(snapshot, btc_snapshot)
     funding_rate = float((premium_info or {}).get("funding_rate", 0.0))
     premium_bps = float((premium_info or {}).get("premium_bps", 0.0))
+    funding_observation = funding_schedule_metadata(premium_info)
 
     output = []
     for side in ("LONG", "SHORT"):
@@ -220,6 +259,10 @@ def assess_pro_v2(symbol, snapshot, tick_size, btc_snapshot, cfg,
         prior_box = five[-32:-2]
         sweep_ref = min(b.l for b in prior_box) if sign == 1 else max(b.h for b in prior_box)
         htf_pools = _htf_sweep_pools(snapshot, side)
+        if strict:
+            htf_pools=[(name,level) for name,level in htf_pools if name in ('15m_pivot','1h_pivot')]
+            names=('PDL','Monday_LOW') if side=='LONG' else ('PDH','Monday_HIGH')
+            htf_pools.extend((name,context['levels'][name]) for name in names if name in context['levels'])
         wick_low = min(b.l for b in five[-2:])
         wick_high = max(b.h for b in five[-2:])
         swept_pools = [
@@ -264,10 +307,13 @@ def assess_pro_v2(symbol, snapshot, tick_size, btc_snapshot, cfg,
                 "vwap_z": round(vwap_z, 3),
                 "liquidity_tier": tier,
                 "swept_pools": sorted(set(swept_pools)),
+                "local_5m_swept": bool(local_swept),
+                "btc_direction_reason": btc_reason,
                 "wick_ratio": round(wick_ratio, 3),
                 "close_loc": round(close_loc, 3),
                 "micro_rsi_div": micro_div,
                 "rs_vs_btc_bps": round(rs_bps, 2),
+                **funding_observation,
                 "funding_rate": round(funding_rate, 6),
                 "premium_bps": round(premium_bps, 2),
                 "crowded_flush": crowded_flush,
@@ -318,12 +364,18 @@ def assess_pro_v2(symbol, snapshot, tick_size, btc_snapshot, cfg,
                 "compression_ratio": round(median_prior_range / a5, 3),
                 "ema_squeeze": ema_squeeze,
                 "rs_vs_btc_bps": round(rs_bps, 2),
+                **funding_observation,
                 "funding_rate": round(funding_rate, 6),
                 "premium_bps": round(premium_bps, 2),
                 "mtf_confluence": mtf_vcp,
             },
         ))
 
+    if strict:
+        for sig in output:
+            sig.research.update(selector_context_version=context['selector_context_version'],
+                                context_asof_ms=context['context_asof_ms'],
+                                utc_reference_levels=context['levels'])
     return output, []
 
 

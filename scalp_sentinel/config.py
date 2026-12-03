@@ -63,6 +63,10 @@ class Config:
     pro_correlation_threshold: float = 0.75
     pro_stop_cooldown_minutes: int = 75
     scan_workers: int = 8
+    pro_path_shadow_enabled: bool = False
+    pro_v2_path_engine_enabled: bool = False
+    pro_strict_context_enabled: bool = False
+    pro_paired_experiments_enabled: bool = False
 
     def validate(self):
         from math import isfinite
@@ -153,6 +157,10 @@ class Config:
             primary_notifications_paused=bool_env("PRIMARY_NOTIFICATIONS_PAUSED", False),
             standard_pro_shadow=bool_env("STANDARD_PRO_SHADOW", True),
             standard_pro_v2_shadow=bool_env("STANDARD_PRO_V2_SHADOW", True),
+            pro_path_shadow_enabled=bool_env("PRO_PATH_SHADOW_ENABLED", False),
+            pro_v2_path_engine_enabled=bool_env("PRO_V2_PATH_ENGINE_ENABLED", False),
+            pro_strict_context_enabled=bool_env("PRO_STRICT_CONTEXT_ENABLED", False),
+            pro_paired_experiments_enabled=bool_env("PRO_PAIRED_EXPERIMENTS_ENABLED", False),
             pro_telegram_enabled=bool_env("PRO_TELEGRAM_ENABLED", False),
             pro_telegram_cohort=os.getenv("PRO_TELEGRAM_COHORT", "standard-pro-v2").strip(),
             pro_max_cost_r=float(os.getenv("PRO_MAX_COST_R", .25)),

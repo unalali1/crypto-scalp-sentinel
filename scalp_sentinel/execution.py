@@ -1,7 +1,17 @@
 """Pre-delivery price and cost gates shared by primary and shadow cohorts."""
 from math import isfinite
+from decimal import Decimal
 from .engine import price_round
 from .standard_quality import enhanced, risk_plan
+
+
+def cost_break_even(entry, sign, fee_bps, exit_friction_bps, tick_size):
+    """Remaining unit's fee-inclusive break-even before funding."""
+    e = Decimal(str(entry))
+    f = Decimal(str(fee_bps)) / 10000
+    g = (Decimal(str(fee_bps)) + Decimal(str(exit_friction_bps))) / 10000
+    b = e * (1 + sign * f) / (1 - sign * g)
+    return price_round(b, tick_size, up=sign == 1)
 
 
 def prepare(signal, book, now_ms, cfg):
@@ -104,8 +114,7 @@ def prepare_standard(signal, book, now_ms, cfg):
     hold_minutes = getattr(signal, 'max_hold_minutes_override', None) or cfg.max_hold_minutes
     be_stop = entry
     if getattr(signal, 'cost_adjusted_be', False):
-        roundtrip_frac = (2*cfg.fee_bps+exit_bps)/10000
-        be_stop = price_round(entry*(1+sign*roundtrip_frac), signal.tick_size, up=sign == 1)
+        be_stop = cost_break_even(entry, sign, cfg.fee_bps, exit_bps, signal.tick_size)
     signal.entry = entry
     signal.tp1 = price_round(entry+sign*tp1_r*risk, signal.tick_size, up=sign == 1)
     signal.tp2 = price_round(entry+sign*tp2_r*risk, signal.tick_size, up=sign == 1)
@@ -130,4 +139,47 @@ def prepare_standard(signal, book, now_ms, cfg):
             cost_r=(2*cfg.fee_bps+exit_bps)/10000*market/market_risk if market_risk>0 else None,
             note='Indicative quote; delayed fill is tracked separately; no guaranteed execution'))
     signal.journal.update(risk_plan(entry,signal.stop,cost_r,cfg))
+    return None
+
+
+def final_pro_checks(signal, snapshot, zones, cfg):
+    """Revalidate the selected entry against the common final executable quote.
+
+    This is a separate, recorded decision-policy revision; selector inputs
+    and the original strategy revision remain available for historical replay.
+    """
+    from .standard_shadow_pro import _room_r
+    from .standard_shadow_pro_v2 import htf_confluence_context
+
+    p=signal.journal
+    risk=abs(signal.entry-signal.stop)
+    if risk<=0:
+        return "invalid_stop"
+    try:
+        volume=float(snapshot["ticker"]["quoteVolume"])
+    except (KeyError,TypeError,ValueError,OverflowError):
+        return "missing_quote_volume"
+    if not isfinite(volume) or volume<cfg.pro_min_quote_volume_usdt:
+        return "pro_final_quote_volume"
+    if p["top_book_notional_usdt"]<2500.0:
+        return "pro_final_thin_book"
+    if p["spread_bps"]>cfg.pro_max_spread_bps:
+        return "pro_final_spread"
+    if abs(signal.entry-p["reference_entry"])>cfg.max_entry_drift_atr*signal.atr5:
+        return "pro_final_entry_drift"
+    if not (.55<=risk/signal.atr5<=2.50 and risk/signal.entry<=.015
+            and .001<=signal.atr5/signal.entry<=.025):
+        return "pro_final_stop_atr"
+    if p["estimated_cost_r"]>cfg.pro_max_cost_r:
+        return "cost_to_risk"
+    room=_room_r(signal.side,signal.entry,risk,snapshot)
+    if room<1.15:
+        return "pro_final_structure_room"
+    context,blocked=htf_confluence_context(signal.side,signal.entry,risk,zones or [])
+    if blocked:
+        return "pro_final_htf_wall"
+    p.update(room_to_structure_r=round(room,3),final_htf_context=context,
+             final_quote_volume_usdt=volume,
+             decision_policy_version="pro-common-quote-v1",
+             final_min_book_notional_usdt=2500.0)
     return None
