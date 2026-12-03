@@ -43,7 +43,8 @@ def compare_trade(original,bars,funding_events=None,agg_loader=None):
         sent=int(original["sent_at_ms"])
         cursor=(sent+MINUTE-1)//MINUTE*MINUTE-MINUTE
         clean={k:deepcopy(p[k]) for k in required}
-        for k in ("expires_at_ms","funding_expected_times"):
+        for k in ("expires_at_ms","funding_expected_times","funding_next_time_ms",
+                  "funding_interval_hours","funding_schedule_observed_ms","funding_info_observed_ms"):
             if k in p:
                 clean[k]=deepcopy(p[k])
         clean.update(execution_version=VERSION,entry_mode="passive_limit",cost_model="paper-v2")

@@ -351,3 +351,146 @@ class PostgresForward(unittest.TestCase):
         c.conn.commit()
         self.assertTrue(j.record_score_low(s,NOW))
         self.assertFalse(j.record_score_low(s,NOW))
+
+    def test_prune_preserves_uncertain_pro_claims_and_prunes_non_recorded_opportunities(self):
+        # F-04: prune() must NEVER delete reserved/queued/attempting/uncertain claims for ANY
+        # cohort, must prune old sent/silent/failed/filtered claims, and must prune old
+        # non-recorded opportunity events while preserving stage='recorded' rows.
+        c = self.storage(); j = Journal(c.conn)
+        old_ms = NOW - 40 * 86_400_000
+        for delivery in ("reserved", "queued", "attempting", "uncertain", "sent", "silent", "failed", "filtered"):
+            c.conn.execute("""INSERT INTO scalp_setup_claims (cohort, setup_id, symbol, claimed_ms, delivery)
+                VALUES ('standard-pro-v2', %s, 'BTCUSDT', %s, %s)""",
+                (f"setup-{delivery}", old_ms, delivery))
+        for stage in ("prefilter", "assessment", "execution", "selection", "recorded"):
+            c.conn.execute("""INSERT INTO scalp_opportunity_events
+                (cohort, opportunity_id, scan_ms, stage, symbol, side, strategy, observed_ms, reason, details)
+                VALUES ('standard-pro-v2', %s, %s, %s, 'BTCUSDT', 'LONG', 'pro-sfp-v2', %s, 'test', '{}'::jsonb)""",
+                (f"opp-{stage}", old_ms, stage, old_ms))
+        c.conn.commit()
+        j.prune(NOW, 30)
+        remaining_claims = {
+            r[0] for r in c.conn.execute("SELECT delivery FROM scalp_setup_claims").fetchall()
+        }
+        remaining_stages = {
+            r[0] for r in c.conn.execute("SELECT stage FROM scalp_opportunity_events").fetchall()
+        }
+        c.conn.commit()
+        self.assertEqual(remaining_claims, {"reserved", "queued", "attempting", "uncertain"})
+        self.assertEqual(remaining_stages, {"recorded"})
+
+    def test_settle_primary_rotates_past_50_permanently_pending_rows(self):
+        # F-09: 50 permanently pending rows must not starve row #51 in settle_primary.
+        import json
+        from unittest.mock import Mock
+        c = self.storage(); j = Journal(c.conn)
+        for i in range(51):
+            sym = "TARGET" if i == 50 else f"STUCK{i:02d}"
+            # Row 50 is sub-hour (no missing schedule) and settles; rows 0..49 cross UTC hour
+            # boundary with no schedule so they stay permanently pending.
+            sent = 60_000 if i == 50 else 0
+            finished = 120_000 if i == 50 else 3_660_000
+            journal_data = dict(
+                cost_model="paper-v2", fee_bps=5, exit_friction_bps=3, tp1_fraction=0.5,
+                gross_r_low=-1.0, gross_r_high=-1.0, execution_cost_r=0.1, execution_cost_r_low=0.1,
+                net_r_low=-1.1, net_r_high=-1.1, costs_complete=False,
+            )
+            c.conn.execute("""INSERT INTO scalp_signal_outcomes
+                (symbol, side, signal_ts, sent_at_ms, entry_price, stop_price, tp1_price, tp2_price,
+                 score, checks_json, rvol, cvd, oi_change_pct, status, filled_at_ms, last_checked_ms,
+                 finished_at_ms, strategy_version, journal_json)
+                VALUES (%s,'LONG',%s,%s,100,99,101,102,6,'{}'::jsonb,1.5,0,0,'STOPPED',%s,%s,%s,'ema-pullback',%s::jsonb)""",
+                (sym, i, sent + i, sent, finished, finished, json.dumps(journal_data)))
+        c.conn.commit()
+        client = Mock()
+        client.get.return_value = []
+        # First pass hits rows 0..49 (oldest sent_at_ms), stamps tracking_attempt_ms=now1.
+        now1 = 5_000_000
+        j.settle_primary(client, now1)
+        still_pending = c.conn.execute(
+            "SELECT journal_json->>'costs_complete' FROM scalp_signal_outcomes WHERE symbol='TARGET'"
+        ).fetchone()[0]
+        self.assertEqual(still_pending, "false")
+        # Second pass rotates past the 50 stamped rows and settles TARGET!
+        j.settle_primary(client, now1 + 60_000)
+        settled = c.conn.execute(
+            "SELECT journal_json->>'costs_complete' FROM scalp_signal_outcomes WHERE symbol='TARGET'"
+        ).fetchone()[0]
+        c.conn.commit()
+        self.assertEqual(settled, "true")
+
+    def test_track_shadows_small_budget_still_processes_rows(self):
+        # F-09: track_shadows with budget_seconds <= 10 must use reserve min(10, budget*0.25).
+        import json
+        from unittest.mock import Mock
+        from test_audit_p0_tracker import trade, bar
+        from scalp_sentinel.tracker import MINUTE
+        c = self.storage(); j = Journal(c.conn)
+        t = trade()
+        t["journal_json"]["costs_complete"] = True
+        c.conn.execute("""INSERT INTO scalp_shadow_outcomes
+            (cohort, setup_id, trade, status, sent_at_ms)
+            VALUES ('fixture', 'small-budget', %s::jsonb, 'OPEN', 0)""", (json.dumps(t),))
+        c.conn.commit()
+        client = Mock()
+        client.get.return_value = [bar(1, 100, 100.2, 99.9, 100)]
+        j.track_shadows(client, 2 * MINUTE + 2000, budget_seconds=5)
+        self.assertEqual(client.get.call_count, 1)
+        attempt = c.conn.execute(
+            "SELECT tracking_attempt_ms FROM scalp_shadow_outcomes WHERE setup_id='small-budget'"
+        ).fetchone()[0]
+        c.conn.commit()
+        self.assertEqual(attempt, 2 * MINUTE + 2000)
+
+    def test_concurrent_access_share_lock_with_idempotent_zero_ddl_and_verify(self):
+        # F-05: Once migrated, init_db, Journal, Cooldowns, and verify_database must execute
+        # ZERO ACCESS EXCLUSIVE DDL and complete immediately while a concurrent reader holds
+        # ACCESS SHARE locks on every core table and view.
+        import time
+        from scalp_sentinel.tracker import init_db, run_ddl_with_retry
+        from scalp_sentinel.verify import verify_database
+
+        c = self.storage(); Journal(c.conn)
+        # Hold an open read transaction (ACCESS SHARE) on all core tables & view.
+        holder = psycopg.connect(self.dsn)
+        self.resources.append(holder)
+        for rel in ("scalp_signal_cooldowns", "scalp_signal_outcomes", "scalp_signal_performance",
+                    "scalp_shadow_outcomes", "scalp_price_zone_alerts", "scalp_price_zone_state"):
+            holder.execute(f"SELECT 1 FROM {rel} LIMIT 0")
+        # Now run init_db, Journal, Cooldowns, and verify_database concurrently!
+        started = time.monotonic()
+        c2 = self.storage()
+        executed = init_db(c2.conn)
+        self.assertEqual(executed, 0)
+        Journal(c2.conn)
+        verify_database(self.dsn)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 2.5)
+        # Verify lock_timeout bounds real conflicting DDL instead of hanging forever.
+        with self.assertRaises(psycopg.errors.LockNotAvailable):
+            run_ddl_with_retry(
+                c2.conn,
+                ["ALTER TABLE scalp_signal_outcomes ADD COLUMN IF NOT EXISTS temp_lock_test INTEGER"],
+                max_attempts=1,
+                lock_timeout_ms=150,
+                statement_timeout_ms=1000,
+            )
+        holder.rollback()
+
+    def test_claim_price_zone_does_not_regress_newer_updated_ms(self):
+        # F-16: claim_price_zone upsert guard prevents older updated_ms from overwriting newer state.
+        from scalp_sentinel.confluence import observable_zones
+        c = self.storage(); j = Journal(c.conn)
+        zone = dict(alert_id="TEST:4h:LONG:1", symbol="TEST", timeframe="4h", side="LONG",
+                    zone_low=99, zone_high=101, atr=2, indicators=["RSI", "MACD"],
+                    confirmation_ms=NOW - 1000, context_version="closed-pivot-v2")
+        z = observable_zones([zone])[0]
+        j.observe_price_zones("TEST", [z], 100, NOW + 60_000)
+        stale_alert = dict(z, price=100, distance=0, distance_pct=0, alert_type="htf-proximity")
+        self.assertTrue(j.claim_price_zone(stale_alert, NOW))
+        row = c.conn.execute(
+            "SELECT armed, updated_ms FROM scalp_price_zone_state WHERE symbol='TEST' AND zone_key=%s",
+            (z["zone_id"],),
+        ).fetchone()
+        c.conn.commit()
+        self.assertEqual(row[1], NOW + 60_000)

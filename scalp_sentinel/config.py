@@ -64,6 +64,7 @@ class Config:
     pro_stop_cooldown_minutes: int = 75
     scan_workers: int = 8
     pro_path_shadow_enabled: bool = False
+    pro_v2_path_engine_enabled: bool = False
     pro_strict_context_enabled: bool = False
     pro_paired_experiments_enabled: bool = False
 
@@ -157,6 +158,7 @@ class Config:
             standard_pro_shadow=bool_env("STANDARD_PRO_SHADOW", True),
             standard_pro_v2_shadow=bool_env("STANDARD_PRO_V2_SHADOW", True),
             pro_path_shadow_enabled=bool_env("PRO_PATH_SHADOW_ENABLED", False),
+            pro_v2_path_engine_enabled=bool_env("PRO_V2_PATH_ENGINE_ENABLED", False),
             pro_strict_context_enabled=bool_env("PRO_STRICT_CONTEXT_ENABLED", False),
             pro_paired_experiments_enabled=bool_env("PRO_PAIRED_EXPERIMENTS_ENABLED", False),
             pro_telegram_enabled=bool_env("PRO_TELEGRAM_ENABLED", False),

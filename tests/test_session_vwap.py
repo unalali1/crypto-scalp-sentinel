@@ -32,6 +32,12 @@ class SessionVWAPTests(unittest.TestCase):
         self.assertEqual(v,110)
         self.assertFalse(complete)
 
+    def test_rejects_zero_price_bar_with_positive_base_and_zero_quote(self):
+        with self.assertRaisesRegex(ValueError,"invalid session volume"):
+            utc_session_vwap({"5m":[bar(DAY_MS,300000,110,base=5,quote=0)]},DAY_MS+300000)
+        with self.assertRaisesRegex(ValueError,"invalid session volume"):
+            utc_session_vwap({"5m":[bar(DAY_MS,300000,110,base=0,quote=500)]},DAY_MS+300000)
+
 
 if __name__=="__main__":
     unittest.main()

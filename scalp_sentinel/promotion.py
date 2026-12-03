@@ -25,31 +25,40 @@ def daily_block_lower(rows, alpha, draws=5000, seed=0):
 
 
 def promotion_report(trades, cohort, *, trials=7, draws=5000, seed=0,
-                     null_percentile=None):
-    """Return gate reasons; callers must supply an independent null comparison.
+                     null_percentile=None, asof_ms=None):
+    """DEPRECATED: use scalp_sentinel.cohort_study for predeclared promotion studies.
 
-    `trades` are one cohort's observed paper alerts. No result promotes itself.
-    A null percentile is only valid from a separately documented matched study.
+    Return gate reasons; callers must supply an independent null comparison.
+    `pass_all` is hardcoded False. No result promotes itself.
     """
     if trials<1:
         raise ValueError("trials must include every tried cohort")
     decided=[]
     gap=0
     incomplete=0
+    expired_open=0
     all_rows=list(trades)
+    if asof_ms is None and all_rows:
+        asof_ms=max(t["sent_at_ms"] for t in all_rows)
     for trade in all_rows:
         status=trade["status"]
+        p=trade.get("journal_json") or {}
         if status=="DATA_GAP":
             gap+=1
             continue
         if status in ACTIVE:
+            horizon=int(p.get("entry_window_ms",3_600_000))+int(p.get("max_hold_ms",24*3_600_000))
+            if asof_ms is not None and asof_ms-trade["sent_at_ms"]>horizon:
+                expired_open+=1
             continue
-        p=trade.get("journal_json") or {}
         if status in DECIDED_ZERO:
             value=cost=0.0
         elif p.get("costs_complete") and p.get("net_r_low") is not None and p.get("execution_cost_r") is not None:
+            if p.get("entry_friction_embedded") and "entry_friction_r" not in p:
+                incomplete+=1
+                continue
             value=float(p["net_r_low"])
-            cost=float(p["execution_cost_r"])
+            cost=float(p["execution_cost_r"])+float(p.get("entry_friction_r",0.0))
         else:
             incomplete+=1
             continue
@@ -91,15 +100,18 @@ def promotion_report(trades, cohort, *, trials=7, draws=5000, seed=0,
         reasons.append("data_gap_rate")
     if incomplete:
         reasons.append("incomplete_costs_or_outcomes")
+    if expired_open:
+        reasons.append("expired_open_rows")
     if null_percentile is None or not 0<=null_percentile<=1 or null_percentile<.95:
         reasons.append("independent_null_not_passed")
-    return dict(cohort=cohort,pass_all=False if reasons else True,reasons=reasons,
+    return dict(cohort=cohort,deprecated=True,replacement="scalp_sentinel.cohort_study",
+                numeric_gates_pass=not reasons,pass_all=False,reasons=reasons,
                 decided=n,observed_days=observed_days,regimes=dict(regimes),
                 mean_net_r_low=mean,lower_bound=lower,alpha_per_cohort=alpha,
                 doubled_cost_mean=doubled_cost_mean,
                 positive_gain_concentration=concentration,data_gap_rate=gap_rate,
-                incomplete=incomplete,null_percentile=null_percentile,
-                note="Research gate only; matched null must be supplied from untouched data; not account returns.")
+                incomplete=incomplete,expired_open=expired_open,null_percentile=null_percentile,
+                note="DEPRECATED: use scalp_sentinel.cohort_study for promotion evaluation. pass_all is hardcoded False; not account returns.")
 
 
 def main():

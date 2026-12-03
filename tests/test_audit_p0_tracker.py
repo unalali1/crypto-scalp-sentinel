@@ -99,6 +99,67 @@ class AuditTrackerTests(unittest.TestCase):
                 self.assertAlmostEqual(out["journal_json"]["mfe_r"],.1)
                 self.assertEqual(out["journal_json"]["mae_r"],0)
 
+    def test_legacy_settle_funding_uncertain_minute_bounds(self):
+        # Kills M5b: uncertain-minute funding (fill minute, exit minute, TP1 minute,
+        # or AMBIGUOUS status) must widen funding_r_low/high conservatively in both signs.
+        for rate, exp_lo, exp_hi in (
+            ("0.001", 0.0, 0.1),     # positive funding paid by LONG: uncertain => [0, +0.1]
+            ("-0.001", -0.1, 0.0),   # negative funding earned by LONG: uncertain => [-0.1, 0]
+        ):
+            with self.subTest(rate=rate, case="fill_minute"):
+                t = trade("LONG", "OPEN")
+                t.update(status="STOPPED", filled_at_ms=60_000, finished_at_ms=240_000, stop_at_ms=240_000)
+                t["journal_json"].update(gross_r_low=-1.0, gross_r_high=-1.0,
+                                         execution_cost_r=0.1, execution_cost_r_low=0.1,
+                                         net_r_low=-1.1, net_r_high=-1.1, costs_complete=False)
+                settle_funding(t, [{"fundingTime": 60_000, "fundingRate": rate, "markPrice": "100"}])
+                p = t["journal_json"]
+                self.assertAlmostEqual(p["funding_r_low"], exp_lo)
+                self.assertAlmostEqual(p["funding_r_high"], exp_hi)
+                self.assertAlmostEqual(p["net_r_low"], -1.1 - exp_hi)
+                self.assertAlmostEqual(p["net_r_high"], -1.1 - exp_lo)
+                self.assertTrue(p["costs_complete"])
+
+            with self.subTest(rate=rate, case="exit_minute"):
+                t = trade("LONG", "OPEN")
+                t.update(status="STOPPED", filled_at_ms=60_000, finished_at_ms=240_000, stop_at_ms=240_000)
+                t["journal_json"].update(gross_r_low=-1.0, gross_r_high=-1.0,
+                                         execution_cost_r=0.1, execution_cost_r_low=0.1,
+                                         net_r_low=-1.1, net_r_high=-1.1, costs_complete=False)
+                settle_funding(t, [{"fundingTime": 240_000, "fundingRate": rate, "markPrice": "100"}])
+                p = t["journal_json"]
+                self.assertAlmostEqual(p["funding_r_low"], exp_lo)
+                self.assertAlmostEqual(p["funding_r_high"], exp_hi)
+
+            with self.subTest(rate=rate, case="certain_middle_minute"):
+                t = trade("LONG", "OPEN")
+                t.update(status="STOPPED", filled_at_ms=60_000, finished_at_ms=240_000, stop_at_ms=240_000)
+                t["journal_json"].update(gross_r_low=-1.0, gross_r_high=-1.0,
+                                         execution_cost_r=0.1, execution_cost_r_low=0.1,
+                                         net_r_low=-1.1, net_r_high=-1.1, costs_complete=False)
+                settle_funding(t, [{"fundingTime": 120_000, "fundingRate": rate, "markPrice": "100"}])
+                p = t["journal_json"]
+                exact = float(rate) * 100.0
+                self.assertAlmostEqual(p["funding_r_low"], exact)
+                self.assertAlmostEqual(p["funding_r_high"], exact)
+
+    def test_legacy_ambiguous_entry_tracks_surviving_path_across_bar2_gap(self):
+        # F-02: legacy paper-v2 trade encountering fill + TP1 on Bar 1 must NOT
+        # terminate on Bar 1 with a -1R floor; it must track Bar 2 gap accurately.
+        for side, b1, b2, expected in (
+            ("LONG", bar(1, 100.5, 101.2, 99.9, 100.7), bar(2, 96, 96.2, 95.8, 96.1), -1.1292),
+            ("SHORT", bar(1, 99.5, 100.1, 98.8, 99.3), bar(2, 104, 104.2, 103.8, 103.9), -1.1308),
+        ):
+            with self.subTest(side=side):
+                t = trade(side, "AWAITING_ENTRY")
+                mid = advance_trade(t, [b1])
+                self.assertIn(mid["status"], ("OPEN", "TP1_HIT"))
+                self.assertIsNone(mid["finished_at_ms"])
+                final = advance_trade(json.loads(json.dumps(mid)), [b2])
+                self.assertEqual(final["status"], "AMBIGUOUS_ENTRY")
+                self.assertAlmostEqual(final["journal_json"]["net_r_low"], expected)
+                self.assertLess(final["journal_json"]["net_r_low"], -1.1)
+
 
 if __name__ == "__main__":
     unittest.main()

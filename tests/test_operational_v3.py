@@ -125,5 +125,111 @@ class OperationalV3(unittest.TestCase):
         self.assertEqual(p["unknown_pairs"],1)
         self.assertAlmostEqual(r["cohorts"]["experiment"]["gross_unit_exposure_upper"],.4)
 
+    def test_stale_higher_shared_ip_header_cannot_refund_inflight_reservations(self):
+        # F-06: an earlier slow request returning a slightly higher server header
+        # must never wipe out concurrently in-flight local reservations.
+        clock = [0.0]
+        b = RequestBudget(1000, clock=lambda: clock[0])
+        b.observe({"X-MBX-USED-WEIGHT-1M": "800"}, 200, 10)
+        clock[0] = 1.0
+        slow_tok = b.acquire("/fapi/v1/klines", {"limit": 100})  # weight 2
+        self.assertIsNotNone(slow_tok)
+        clock[0] = 2.0
+        # Reserve 150 weight in-flight while slow_tok is still pending.
+        inflight_tokens = [b.acquire("/fapi/v1/aggTrades", {}) for _ in range(7)]  # 140 weight
+        self.assertTrue(all(tok is not None for tok in inflight_tokens))
+        self.assertEqual(b.snapshot()["inflight_weight"], 142)
+        clock[0] = 3.0
+        # Slow request finishes with slightly higher shared-IP header (850 > 800).
+        # Effective must be 850 + 140 = 990, NOT 850 + 0!
+        b.observe({"X-MBX-USED-WEIGHT-1M": "850"}, 200, 2000, token=slow_tok)
+        b.release(slow_tok)
+        self.assertEqual(b.snapshot()["inflight_weight"], 140)
+        self.assertFalse(b.admit("/fapi/v1/aggTrades", {}))  # 990 + 20 > 1000 -> rejected!
+        # Also verify direct admit() without acquire/release is never refunded by stale higher header.
+        b2 = RequestBudget(1000, clock=lambda: clock[0])
+        b2.observe({"X-MBX-USED-WEIGHT-1M": "800"}, 200, 10)
+        clock[0] = 4.0
+        for _ in range(7):
+            self.assertTrue(b2.admit("/fapi/v1/aggTrades", {}))  # +140 -> effective 940
+        clock[0] = 5.0
+        b2.observe({"X-MBX-USED-WEIGHT-1M": "850"}, 200, 10)  # stale higher header
+        self.assertFalse(b2.admit("/fapi/v1/aggTrades", {}))  # must stay >= 940; 850+140=990 -> rejected!
+
+    def test_funding_rate_limit_gt_200_uses_75_cap_while_limit_100_uses_400(self):
+        # F-07: /fapi/v1/fundingRate limit>200 enforces 75/5min; limit<=200 enforces 400/5min.
+        clock = [0.0]
+        b = RequestBudget(2000, clock=lambda: clock[0])
+        self.assertEqual(sum(b.admit("/fapi/v1/fundingRate", {"limit": 1000}) for _ in range(80)), 75)
+        # Small limit<=200 requests still have remaining capacity up to 400 total.
+        self.assertEqual(sum(b.admit("/fapi/v1/fundingRate", {"limit": 100}) for _ in range(330)), 325)
+        self.assertFalse(b.admit("/fapi/v1/fundingRate", {"limit": 100}))
+        clock[0] = 301.0
+        self.assertTrue(b.admit("/fapi/v1/fundingRate", {"limit": 1000}))
+
+    def test_parallel_context_prefetch_bounds_cold_latency_and_proximity_sort_prefers_closest_1d(self):
+        import time
+        from scalp_sentinel.main import Runner
+        from scalp_sentinel.journal import Journal
+        from test_standard_pro import NOW, _pro_cfg
+
+        # F-08: 20 symbols * 3 timeframes = 60 calls * 0.05s = 3.0s sequential, < 0.8s parallel with 8 workers.
+        r = Runner.__new__(Runner)
+        syms = [f"SYM{i}USDT" for i in range(20)]
+        r.cfg = _pro_cfg(symbols=tuple(syms), scan_workers=8)
+        r.exchange = {s: {"filters": [{"filterType": "PRICE_FILTER", "tickSize": "0.01"}]} for s in syms}
+        r.snapshots = {s: {"5m": [], "15m": []} for s in syms}
+        class SlowClient:
+            def hourly_candles(self, sym, asof):
+                time.sleep(0.03)
+                return [[asof - 3600000, "1", "2", "1", "1", "1", asof - 1]]
+            def context_candles(self, sym, tf, asof):
+                time.sleep(0.03)
+                return [[asof - 14400000, "1", "2", "1", "1", "1", asof - 1]]
+        r.client = SlowClient()
+        started = time.monotonic()
+        r._prefetch_pro_context(syms, NOW, need_htf=True, deadline=started + 10)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.2)
+        for s in syms:
+            self.assertIn("1h", r.snapshots[s])
+            self.assertIn("4h", r.snapshots[s])
+            self.assertIn("1d", r.snapshots[s])
+
+        # F-16: proximity_context_tick sorts by (distance, 0 if tf == "1d" else 1) before claiming.
+        r2 = Runner.__new__(Runner)
+        r2.cfg = _pro_cfg(symbols=("BTCUSDT",), dry_run=False, telegram_token="tok", telegram_chat_id="chat")
+        r2.journal = Journal()
+        r2.exchange = {"BTCUSDT": {"filters": [{"filterType": "PRICE_FILTER", "tickSize": "0.1"}]}}
+        r2.snapshots = {"BTCUSDT": {"book": {"bidPrice": "100", "askPrice": "100.1", "time": NOW}}}
+        class CtxClient:
+            def get(self, path):
+                return [{"symbol": "BTCUSDT", "bidPrice": "100", "askPrice": "100.1", "time": NOW}]
+            def context_candles(self, sym, tf, asof):
+                dur = {"4h": 14400000, "1d": 86400000}[tf]
+                end = asof // dur * dur
+                return [[t, "100", "101", "99", "100", "10", t + dur - 1] for t in range(end - 60 * dur, end, dur)]
+        r2.client = CtxClient()
+        # Unsorted alerts: 4h far, 4h tied-close, 1d tied-close -> 1d tied-close must win the 30m claim!
+        alerts = [
+            {"alert_id": "far4h", "zone_key": "far4h", "symbol": "BTCUSDT", "timeframe": "4h",
+             "side": "LONG", "role": "Destek", "low": 98, "high": 99, "distance": 1.0, "atr1h": 1.0,
+             "price": 100.05, "distance_pct": 1.0, "indicators": ["RSI", "MACD"]},
+            {"alert_id": "tie4h", "zone_key": "tie4h", "symbol": "BTCUSDT", "timeframe": "4h",
+             "side": "LONG", "role": "Destek", "low": 99.5, "high": 100, "distance": 0.05, "atr1h": 1.0,
+             "price": 100.05, "distance_pct": 0.05, "indicators": ["RSI", "MACD"]},
+            {"alert_id": "tie1d", "zone_key": "tie1d", "symbol": "BTCUSDT", "timeframe": "1d",
+             "side": "LONG", "role": "Destek", "low": 99.5, "high": 100, "distance": 0.05, "atr1h": 1.0,
+             "price": 100.05, "distance_pct": 0.05, "indicators": ["RSI", "MACD"]},
+        ]
+        captured = []
+        with patch("scalp_sentinel.main.detect_confluences", return_value=[]), \
+             patch("scalp_sentinel.main.nearby_confluence_alerts", return_value=alerts), \
+             patch("scalp_sentinel.main.send_telegram", side_effect=lambda t, c, msg: captured.append(msg)), \
+             patch("scalp_sentinel.main.format_confluence_proximity_digest",
+                   side_effect=lambda grp, tz: ",".join(a["zone_key"] for a in grp)):
+            self.assertEqual(r2.proximity_context_tick(["BTCUSDT"], NOW), 1)
+        self.assertEqual(captured, ["tie1d"])
+
 if __name__=="__main__":
     unittest.main()

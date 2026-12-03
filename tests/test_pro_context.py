@@ -78,6 +78,44 @@ class StrictContextTests(unittest.TestCase):
         reasons,_=validate_context("BTCUSDT",snap,None,p,[],NOW)
         self.assertIn("pro2_missing_or_stale_funding",reasons)
 
+    def test_closed_history_rejects_nan_and_corrupted_ohlcv(self):
+        # F-12: NaN 4h close or invalid OHLCV must be rejected by closed_history/validate_context.
+        for bad_idx, bad_val in ((4, "NaN"), (3, "0"), (3, "-5"), (2, "90"), (5, "-1")):
+            with self.subTest(bad_idx=bad_idx, bad_val=bad_val):
+                snap = fixture()
+                snap["4h"][-1][bad_idx] = bad_val
+                self.assertFalse(closed_history(snap["4h"], DURATIONS["4h"], NOW, 60))
+                reasons, _ = validate_context("BTCUSDT", snap, None, premium(), [])
+                self.assertIn("pro2_missing_or_stale_4h", reasons)
+
+    def test_assess_pro_v2_strict_passing_integration_path(self):
+        from test_standard_pro_v2 import _v2_snapshot
+        snap = _v2_snapshot("LONG", setup="sfp")
+        btc = _v2_snapshot("LONG", setup="vcp")
+        # Align snapshot asof_ms to a Wednesday with full closed 5m/15m/1h/4h/1d history and quote volume.
+        asof = snap["asof_ms"]
+        for tf, dur in DURATIONS.items():
+            if tf not in snap:
+                snap[tf] = rows(dur, 100, asof)
+                btc[tf] = rows(dur, 100, asof)
+        # Ensure 5m/15m/1h bars have consistent non-zero quote volume for UTC session VWAP.
+        for s in (snap, btc):
+            for tf in ("5m", "15m", "1h"):
+                for r in s[tf]:
+                    if float(r[7]) == 0:
+                        r[7] = str(float(r[4]) * float(r[5]))
+            # Ensure 1d covers previous day and Monday (use 100 daily bars aligned to asof).
+            s["1d"] = rows(DURATIONS["1d"], 100, asof)
+        cfg = replace(_pro_cfg(), pro_strict_context_enabled=True)
+        signals, reasons = assess_pro_v2("ETHUSDT", snap, "0.01", btc, cfg,
+                                         premium_info=premium(asof), confluence_zones=[],
+                                         context_decision_ms=asof)
+        self.assertEqual(reasons, [])
+        self.assertTrue(signals)
+        sfp = next(s for s in signals if s.side == "LONG" and s.strategy_version == "pro-sfp-v2")
+        self.assertEqual(sfp.research["selector_context_version"], "pro-context-v1")
+        self.assertIn("PDL", sfp.research["utc_reference_levels"])
+
 
 if __name__=="__main__":
     unittest.main()

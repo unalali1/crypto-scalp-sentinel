@@ -175,7 +175,7 @@ def final_pro_checks(signal, snapshot, zones, cfg):
     room=_room_r(signal.side,signal.entry,risk,snapshot)
     if room<1.15:
         return "pro_final_structure_room"
-    context,blocked=htf_confluence_context(signal.side,signal.entry,risk,zones)
+    context,blocked=htf_confluence_context(signal.side,signal.entry,risk,zones or [])
     if blocked:
         return "pro_final_htf_wall"
     p.update(room_to_structure_r=round(room,3),final_htf_context=context,

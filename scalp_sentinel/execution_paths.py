@@ -12,6 +12,7 @@ from math import isfinite
 
 VERSION = "paper-path-v3"
 MINUTE = 60000
+HOUR_MS = 3_600_000
 ACTIVE_PHASES = ("AWAITING_ENTRY", "OPEN", "TP1_HIT")
 
 
@@ -248,19 +249,25 @@ def advance_paths(trade,candles,agg_loader=None):
                 raise ValueError("invalid market proxy open")
             deadline=min(trade["sent_at_ms"]+p["entry_window_ms"],
                          p.get("expires_at_ms",trade["sent_at_ms"]+p["entry_window_ms"]))
-            fill=price_round(opening*(1+sign*(p["spread_bps"]/2+p["slippage_bps"])/10000),
-                             p["tick_size"],up=sign==1)
-            risk=sign*(fill-trade["stop_price"])
-            cost=(2*p["fee_bps"]+p["exit_friction_bps"])/10000*fill/risk if risk>0 else None
             reason=None
+            fill=None
+            risk=None
+            cost=None
             if ts+MINUTE>deadline:
                 reason="entry_window_expired"
-            elif not p["price_min"]<=fill<=p["price_max"] or risk<=0:
+            elif sign*(opening-trade["stop_price"])<=0:
                 reason="entry_drift_or_stop"
-            elif not .55<=risk/p["entry_atr5"]<=2.50 or risk/fill>.015:
-                reason="entry_risk"
-            elif cost is None or cost>p["max_entry_cost_r"]:
-                reason="entry_cost"
+            else:
+                fill=price_round(opening*(1+sign*(p["spread_bps"]/2+p["slippage_bps"])/10000),
+                                 p["tick_size"],up=sign==1)
+                risk=sign*(fill-trade["stop_price"])
+                cost=(2*p["fee_bps"]+p["exit_friction_bps"])/10000*fill/risk if risk>0 else None
+                if not p["price_min"]<=fill<=p["price_max"] or risk<=0:
+                    reason="entry_drift_or_stop"
+                elif not .55<=risk/p["entry_atr5"]<=2.50 or risk/fill>.015:
+                    reason="entry_risk"
+                elif cost is None or cost>p["max_entry_cost_r"]:
+                    reason="entry_cost"
             if reason:
                 paths={replace(x,phase="NO_ENTRY",exit_time=ts) if x.phase=="AWAITING_ENTRY" else x for x in paths}
                 p["market_proxy_rejection"]=reason
@@ -316,7 +323,11 @@ def advance_paths(trade,candles,agg_loader=None):
         trade["finished_at_ms"]=None
         p.update(net_r_low=None,net_r_high=None,costs_complete=False)
         return trade
-    if len(phases)==1:
+    vals=[path_economics(trade,x) for x in paths]
+    nets=[x[2] for x in vals]
+    exit_prices={round(x.exit_price,9) for x in paths if x.exit_price is not None}
+    multi_price_ambiguous=(len(paths)>1 and (max(nets)-min(nets)>1e-9 or len(exit_prices)>1))
+    if len(phases)==1 and not multi_price_ambiguous:
         trade["status"]=next(iter(phases))
     elif not p["fill_certain"]:
         trade["status"]="AMBIGUOUS_ENTRY"
@@ -325,14 +336,56 @@ def advance_paths(trade,candles,agg_loader=None):
     else:
         trade["status"]="AMBIGUOUS_EXIT"
     trade["finished_at_ms"]=max(x.exit_time for x in paths if x.exit_time is not None)
-    trade["tp2_at_ms"]=min(x.exit_time for x in paths) if phases=={"TP2_HIT"} else None
-    trade["stop_at_ms"]=min(x.exit_time for x in paths) if phases in ({"STOPPED"},{"TP1_THEN_BREAKEVEN"},{"TP1_THEN_STOP"}) else None
-    vals=[path_economics(trade,x) for x in paths]
+    trade["tp2_at_ms"]=min(x.exit_time for x in paths) if trade["status"]=="TP2_HIT" else None
+    trade["stop_at_ms"]=(min(x.exit_time for x in paths)
+                         if trade["status"] in ("STOPPED","TP1_THEN_BREAKEVEN","TP1_THEN_STOP") else None)
     p.update(gross_r_low=min(x[0] for x in vals),gross_r_high=max(x[0] for x in vals),
              execution_cost_r=min(x[1] for x in vals),execution_cost_r_high=max(x[1] for x in vals),
-             net_r_low=min(x[2] for x in vals),net_r_high=max(x[2] for x in vals),
+             net_r_low=min(nets),net_r_high=max(nets),
              costs_complete=not filled)
     return trade
+
+
+def expected_funding_times(policy, start, end):
+    """Derive all expected funding payment timestamps in [start, end].
+
+    Steps forward from funding_next_time_ms by funding_interval_hours until > end,
+    and includes any legacy funding_expected_times list. Fails closed when the
+    schedule is missing and [start, end] crosses any UTC hour boundary.
+    """
+    legacy = set()
+    for raw in policy.get("funding_expected_times", []):
+        ts = int(raw)
+        if start <= ts <= end:
+            legacy.add(ts)
+    next_raw = policy.get("funding_next_time_ms")
+    interval_raw = policy.get("funding_interval_hours")
+    next_ts = None
+    interval_hours = None
+    if next_raw is not None and interval_raw is not None:
+        try:
+            nt = int(next_raw)
+            ih = int(interval_raw)
+            if nt > 0 and 1 <= ih <= 24:
+                next_ts = nt
+                interval_hours = ih
+        except (TypeError, ValueError, OverflowError):
+            next_ts = None
+            interval_hours = None
+    if next_ts is None or interval_hours is None:
+        if start // HOUR_MS < end // HOUR_MS:
+            return set(), "missing_funding_schedule"
+        return legacy, None
+    interval_ms = interval_hours * HOUR_MS
+    derived = set(legacy)
+    t = next_ts
+    if t < start:
+        steps = (start - t + interval_ms - 1) // interval_ms
+        t += steps * interval_ms
+    while t <= end:
+        derived.add(t)
+        t += interval_ms
+    return derived, None
 
 
 def settle_path_funding(trade, events):
@@ -340,21 +393,36 @@ def settle_path_funding(trade, events):
 
     Timestamps in OHLC paths are minute buckets; order within a bucket is
     unknown, so retain a quantity interval. A missing explicitly expected
-    payment remains pending, not silently zero.
+    payment or missing schedule across a UTC hour boundary remains pending,
+    not silently zero.
     """
     p=trade["journal_json"]
     paths=[Path(**x) for x in p["execution_paths"]]
     if any(x.phase in ACTIVE_PHASES for x in paths):
         return
-    by_time={int(e["fundingTime"]):e for e in events}
+    by_time={}
+    for e in events:
+        ts=int(e["fundingTime"])
+        rate=float(e["fundingRate"])
+        mark=float(e["markPrice"])
+        if not (isfinite(rate) and isfinite(mark) and mark>0):
+            raise ValueError("invalid funding event")
+        by_time[ts]=e
     possible=[x for x in paths if x.filled is not None]
-    required={int(t) for t in p.get("funding_expected_times", [])
-              if any(x.filled<=int(t)<x.exit_time+MINUTE for x in possible)}
+    required=set()
+    for x in possible:
+        exp,err=expected_funding_times(p,x.filled,x.exit_time+MINUTE-1)
+        if err:
+            p.update(costs_complete=False,funding_pending_reason=err)
+            return
+        required.update(exp)
     missing=sorted(required-by_time.keys())
     if missing:
-        p.update(costs_complete=False, funding_missing_times=missing)
+        p.update(costs_complete=False,funding_missing_times=missing,
+                 funding_pending_reason="expected_payment_not_published")
         return
     p.pop("funding_missing_times",None)
+    p.pop("funding_pending_reason",None)
     sign=-1 if trade["side"]=="SHORT" else 1
     risk=abs(trade["entry_price"]-trade["stop_price"])
     f=p.get("tp1_fraction",.5)
@@ -366,7 +434,9 @@ def settle_path_funding(trade, events):
             for ts,event in sorted(by_time.items()):
                 if not path.filled<=ts<path.exit_time+MINUTE:
                     continue
-                value=sign*float(event["fundingRate"])*float(event["markPrice"])/risk
+                rate=float(event["fundingRate"])
+                mark=float(event["markPrice"])
+                value=sign*rate*mark/risk
                 if not isfinite(value):
                     raise ValueError("invalid funding event")
                 qlo=qhi=1.0

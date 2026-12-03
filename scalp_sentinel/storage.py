@@ -12,12 +12,14 @@ class Cooldowns:
             raise RuntimeError("DATABASE_URL (PostgreSQL) is required for live Telegram mode")
         if self.is_pg:
             import psycopg
+            from .tracker import init_db, run_ddl_with_retry, table_exists
             self.conn = psycopg.connect(database_url, connect_timeout=8)
-            self.conn.execute("""CREATE TABLE IF NOT EXISTS scalp_signal_cooldowns (
-                symbol TEXT NOT NULL, side TEXT NOT NULL, last_sent_epoch BIGINT NOT NULL,
-                PRIMARY KEY (symbol, side))""")
-            self.conn.commit()
-            from .tracker import init_db
+            if not table_exists(self.conn, "scalp_signal_cooldowns"):
+                run_ddl_with_retry(self.conn, ["""CREATE TABLE IF NOT EXISTS scalp_signal_cooldowns (
+                    symbol TEXT NOT NULL, side TEXT NOT NULL, last_sent_epoch BIGINT NOT NULL,
+                    PRIMARY KEY (symbol, side))"""])
+            else:
+                self.conn.commit()
             init_db(self.conn)
         else:
             self.conn = sqlite3.connect(":memory:")

@@ -23,7 +23,7 @@ def utc_session_vwap(snapshot, asof_ms):
                 continue
             base=Decimal(str(row[5]))
             quote=Decimal(str(row[7]))
-            if not base.is_finite() or not quote.is_finite() or base<0 or quote<0 or (base==0 and quote!=0):
+            if not base.is_finite() or not quote.is_finite() or base<0 or quote<0 or (base==0)!=(quote==0):
                 raise ValueError("invalid session volume")
             key=(opened,closed)
             value=(base,quote)

@@ -17,6 +17,36 @@ from .standard_shadow_pro import (
 PRO_V2_COHORT = "standard-pro-v2"
 
 
+def funding_schedule_metadata(premium_info):
+    """Extract observed funding schedule metadata without altering selection gates."""
+    if not premium_info or premium_info.get("next_funding_time_ms") is None:
+        return {}
+    try:
+        next_ts = int(premium_info["next_funding_time_ms"])
+    except (TypeError, ValueError, OverflowError):
+        return {}
+    if next_ts <= 0:
+        return {}
+    meta = {
+        "funding_schedule_observed_ms": premium_info.get("premium_observed_ms"),
+        "funding_next_time_ms": next_ts,
+        "funding_expected_times": [next_ts],
+    }
+    if premium_info.get("funding_interval_hours") is not None:
+        try:
+            interval = int(premium_info["funding_interval_hours"])
+            if 1 <= interval <= 24:
+                meta["funding_interval_hours"] = interval
+        except (TypeError, ValueError, OverflowError):
+            pass
+    if premium_info.get("funding_info_observed_ms") is not None:
+        try:
+            meta["funding_info_observed_ms"] = int(premium_info["funding_info_observed_ms"])
+        except (TypeError, ValueError, OverflowError):
+            pass
+    return meta
+
+
 def session_bucket(ts_ms):
     """Classify UTC timestamp into liquidity session buckets."""
     dt = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc)
@@ -217,12 +247,7 @@ def assess_pro_v2(symbol, snapshot, tick_size, btc_snapshot, cfg,
     rs_bps = 0.0 if symbol == "BTCUSDT" else rs_vs_btc_bps(snapshot, btc_snapshot)
     funding_rate = float((premium_info or {}).get("funding_rate", 0.0))
     premium_bps = float((premium_info or {}).get("premium_bps", 0.0))
-    funding_observation = {}
-    if premium_info and premium_info.get("next_funding_time_ms") is not None:
-        funding_observation = {
-            "funding_schedule_observed_ms": premium_info.get("premium_observed_ms"),
-            "funding_expected_times": [premium_info["next_funding_time_ms"]],
-        }
+    funding_observation = funding_schedule_metadata(premium_info)
 
     output = []
     for side in ("LONG", "SHORT"):

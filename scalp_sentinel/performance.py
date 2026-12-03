@@ -46,7 +46,7 @@ def outcome_bounds(trade, close):
         "TIMEOUT": (mark, mark),
         "TP1_TIMEOUT": (partial + (1-fraction)*mark,) * 2,
         "AMBIGUOUS_ENTRY": (-1, full), "AMBIGUOUS_EXIT": (-1, full),
-        "TP1_AMBIGUOUS_EXIT": (partial, full),
+        "TP1_AMBIGUOUS_EXIT": (min(partial, partial+(1-fraction)*remainder_r), full),
     }
     if trade["status"] not in states:
         return {"net_r_low": None, "net_r_high": None, "costs_complete": True}
@@ -56,15 +56,22 @@ def outcome_bounds(trade, close):
     # Explicit estimated notional-cost allowance on both sides. Funding
     # is resolved separately from exchange history, never silently assumed 0.
     cost = 2 * (p.get("fee_bps", 5) + p.get("slippage_bps", 2)) / 10000 * entry / risk
+    cost_high = cost
     if p.get('cost_model') == 'paper-v2':
         # Gross R already contains the delayed market entry friction, if any.
         # Weighted exit notional follows from the price-only gross return.
-        # For ambiguous exits charge the larger notional to both bounds.
-        exit_notional=max(entry+side*low*risk,entry+side*high*risk)
-        cost=(entry*p['fee_bps']+exit_notional*(p['fee_bps']+p['exit_friction_bps']))/10000/risk
+        # Use conservative max exit notional for the lower bound and min exit
+        # notional for the upper bound so SHORT paths cannot exceed net_r_high.
+        n_low = entry + side * low * risk
+        n_high = entry + side * high * risk
+        exit_notional = max(n_low, n_high)
+        exit_notional_min = min(n_low, n_high)
+        cost = (entry*p['fee_bps'] + exit_notional*(p['fee_bps']+p['exit_friction_bps']))/10000/risk
+        cost_high = (entry*p['fee_bps'] + exit_notional_min*(p['fee_bps']+p['exit_friction_bps']))/10000/risk
     return {"gross_r_low": low, "gross_r_high": high,
-            "execution_cost_r": cost, "net_r_low": low-cost,
-            "net_r_high": high-cost, "costs_complete": False}
+            "execution_cost_r": cost, "execution_cost_r_low": cost_high,
+            "net_r_low": low-cost,
+            "net_r_high": high-cost_high, "costs_complete": False}
 
 
 def settle_funding(trade, events):
@@ -125,7 +132,7 @@ def settle_funding(trade, events):
         high_cost += max(0, value) if uncertain else value
     p["funding_r_low"], p["funding_r_high"] = low_cost, high_cost
     p["net_r_low"] = p["gross_r_low"] - p["execution_cost_r"] - high_cost
-    p["net_r_high"] = p["gross_r_high"] - p["execution_cost_r"] - low_cost
+    p["net_r_high"] = p["gross_r_high"] - p.get("execution_cost_r_low", p["execution_cost_r"]) - low_cost
     p["costs_complete"] = True
 
 

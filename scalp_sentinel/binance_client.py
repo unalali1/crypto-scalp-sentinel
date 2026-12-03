@@ -47,20 +47,28 @@ class BinanceClient:
         return session
 
     def get(self, path, **params):
+        token = None
         try:
             if time.monotonic() < self._blocked_until:
                 raise RateLimited('exchange_rate_limit_cooldown')
             remaining = getattr(self._local, 'deadline', float('inf')) - time.monotonic()
             if remaining <= 0:
                 raise BinanceError('scan_deadline')
-            if not self.budget.admit(path,params):
+            if hasattr(self.budget, "acquire"):
+                token = self.budget.acquire(path, params)
+                if token is None:
+                    raise RateLimited("local_request_budget")
+            elif not self.budget.admit(path, params):
                 raise RateLimited("local_request_budget")
             started=time.monotonic()
             response = self._session().get(f"{self.base_url}{path}", params=params,
                                           timeout=min(10, remaining))
             # Binance explicitly marks bookTicker weight headers unreliable.
             headers={} if path.endswith("/ticker/bookTicker") else response.headers
-            self.budget.observe(headers,response.status_code,(time.monotonic()-started)*1000)
+            if token is not None:
+                self.budget.observe(headers,response.status_code,(time.monotonic()-started)*1000,token=token)
+            else:
+                self.budget.observe(headers,response.status_code,(time.monotonic()-started)*1000)
             if response.status_code in (418, 429):
                 try:
                     wait = float(response.headers.get('Retry-After', 60))
@@ -81,6 +89,9 @@ class BinanceClient:
             raise BinanceError(f"Binance HTTP {code} at {path}") from None
         except (requests.RequestException, ValueError) as exc:
             raise BinanceError(f"Binance read failed on {path}: {type(exc).__name__}") from None
+        finally:
+            if token is not None and hasattr(self.budget, "release"):
+                self.budget.release(token)
 
     def symbol_info(self):
         data = self.get("/fapi/v1/exchangeInfo")
@@ -176,9 +187,47 @@ class BinanceClient:
         """Fetch and validate the latest fully closed 1h candles (cached hourly)."""
         return self._closed_candles(symbol, "1h", 3_600_000, now_ms, limit=301)
 
+    def funding_info_map(self, now_ms):
+        """Fetch non-default funding intervals once per hour; unlisted perps default to 8h."""
+        key = ("ALL", "standard", "fundingInfo")
+        bucket = now_ms // 3_600_000
+        with self._cache_lock:
+            cached = self._cache.get(key)
+        if cached and cached[0] == bucket:
+            return cached[1]
+        rows = self.get("/fapi/v1/fundingInfo")
+        if not isinstance(rows, list):
+            raise BinanceError("invalid fundingInfo payload")
+        intervals = {}
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            sym = row.get("symbol")
+            if not sym:
+                continue
+            try:
+                hours = int(row["fundingIntervalHours"])
+            except (KeyError, TypeError, ValueError, OverflowError):
+                continue
+            if 1 <= hours <= 24:
+                intervals[sym] = hours
+        result = {
+            "intervals": intervals,
+            "default_interval_hours": 8,
+            "funding_info_observed_ms": now_ms,
+        }
+        with self._cache_lock:
+            self._cache[key] = (bucket, result)
+        return result
+
     def premium_index_map(self, now_ms):
         """Fetch funding rate and mark-vs-index premium for all USD-M perpetuals once per 5m."""
         rows = self.cached(("ALL", "standard", "premiumIndex"), now_ms // 300000, "/fapi/v1/premiumIndex")
+        funding_info = None
+        try:
+            funding_info = self.funding_info_map(now_ms)
+        except Exception:
+            funding_info = None
         out = {}
         if not isinstance(rows, list):
             return out
@@ -197,8 +246,8 @@ class BinanceClient:
                     "funding_rate": funding,
                     "premium_bps": (mark - index) / index * 10_000,
                 }
-                # Never infer an eight-hour schedule or substitute local time
-                # for the source's observed timestamp.
+                # Never infer an eight-hour schedule without fundingInfo or
+                # substitute local time for the source's observed timestamp.
                 try:
                     observed=int(row["time"])
                     next_payment=int(row["nextFundingTime"])
@@ -207,6 +256,13 @@ class BinanceClient:
                 if 0<observed<next_payment and observed<=now_ms+2000:
                     out[sym].update(premium_observed_ms=observed,
                                     next_funding_time_ms=next_payment)
+                    if funding_info is not None:
+                        out[sym].update(
+                            funding_interval_hours=funding_info["intervals"].get(
+                                sym, funding_info["default_interval_hours"]
+                            ),
+                            funding_info_observed_ms=funding_info["funding_info_observed_ms"],
+                        )
         return out
 
     def context_candles(self, symbol, timeframe, now_ms):

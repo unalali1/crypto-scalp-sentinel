@@ -20,11 +20,11 @@ def paper_trade(signal, now_ms):
         journal_json=dict(signal.journal))
 
 
-def catch_up(trade, client, now_ms, agg_loader=None, deadline=None, history=None):
+def catch_up(trade, client, now_ms, agg_loader=None, deadline=None, history=None, reserve_seconds=10.0):
     history=history if history is not None else TrackingHistory(client)
     last=((now_ms-2000)//MINUTE-1)*MINUTE
     for _ in range(2):
-        if deadline is not None and time.monotonic()+10>=deadline:
+        if deadline is not None and time.monotonic()+reserve_seconds>=deadline:
             break
         start=trade["last_checked_ms"]+MINUTE
         if start>last or trade["status"] not in ACTIVE:
@@ -44,6 +44,7 @@ def catch_up(trade, client, now_ms, agg_loader=None, deadline=None, history=None
 
 
 def funding(trade, client, now_ms):
+    from .execution_paths import expected_funding_times
     p=trade.get("journal_json") or {}
     if trade["status"] in ACTIVE or p.get("costs_complete") or not p.get("cost_model"):
         return
@@ -57,9 +58,13 @@ def funding(trade, client, now_ms):
     if start is None:
         start=trade["sent_at_ms"]
     end=trade["finished_at_ms"]+MINUTE-1
+    expected,schedule_err=expected_funding_times(p,start,end)
+    if schedule_err:
+        p.update(costs_complete=False,funding_pending_reason=schedule_err)
+        return
     events=client.get("/fapi/v1/fundingRate",symbol=trade["symbol"],
-        startTime=start,endTime=end,limit=1000)
-    if not isinstance(events,list) or len(events)>=1000:
+        startTime=start,endTime=end,limit=100)
+    if not isinstance(events,list) or len(events)>=100:
         p.update(costs_complete=False,funding_pending_reason="invalid_or_truncated_history")
         return
     try:
@@ -75,7 +80,6 @@ def funding(trade, client, now_ms):
     except (KeyError,TypeError,ValueError,OverflowError):
         p.update(costs_complete=False,funding_pending_reason="invalid_funding_history")
         return
-    expected={int(ts) for ts in p.get("funding_expected_times",[]) if start<=int(ts)<=end}
     missing=sorted(expected-by_time.keys())
     if missing:
         p.update(costs_complete=False,funding_missing_times=missing,
@@ -97,79 +101,116 @@ class Journal:
         self.memory_price_zone_state={}
         self.memory_price_zone_events=[]
         if conn is not None:
-            conn.execute("""CREATE TABLE IF NOT EXISTS scalp_standard_scans (
-                observed_ms BIGINT PRIMARY KEY, metrics JSONB NOT NULL)""")
-            conn.execute("""CREATE TABLE IF NOT EXISTS scalp_daily_reports (
-                report_day TEXT PRIMARY KEY, report JSONB NOT NULL,
-                created_ms BIGINT NOT NULL, delivery TEXT NOT NULL DEFAULT 'disabled')""")
-            conn.execute("""CREATE TABLE IF NOT EXISTS scalp_setup_claims (
-                cohort TEXT NOT NULL, setup_id TEXT NOT NULL, symbol TEXT NOT NULL,
-                claimed_ms BIGINT NOT NULL, delivery TEXT NOT NULL DEFAULT 'reserved',
-                PRIMARY KEY(cohort,setup_id))""")
-            conn.execute("""CREATE TABLE IF NOT EXISTS scalp_shadow_outcomes (
-                cohort TEXT NOT NULL, setup_id TEXT NOT NULL, trade JSONB NOT NULL,
-                status TEXT NOT NULL, sent_at_ms BIGINT NOT NULL,
-                PRIMARY KEY(cohort,setup_id))""")
-            conn.execute("""CREATE TABLE IF NOT EXISTS scalp_replay_frames (
-                symbol TEXT NOT NULL, observed_ms BIGINT NOT NULL,
-                payload BYTEA NOT NULL, PRIMARY KEY(symbol,observed_ms))""")
-            conn.execute("CREATE INDEX IF NOT EXISTS scalp_replay_time ON scalp_replay_frames(observed_ms)")
-            conn.execute("CREATE INDEX IF NOT EXISTS scalp_outcomes_status ON scalp_signal_outcomes(status)")
-            conn.execute("CREATE INDEX IF NOT EXISTS scalp_shadow_status ON scalp_shadow_outcomes(status)")
-            conn.execute("ALTER TABLE scalp_shadow_outcomes ADD COLUMN IF NOT EXISTS tracking_attempt_ms BIGINT NOT NULL DEFAULT 0")
-            conn.execute("""CREATE TABLE IF NOT EXISTS scalp_assessments (
-                symbol TEXT NOT NULL, observed_ms BIGINT NOT NULL, version TEXT NOT NULL,
-                side TEXT NOT NULL, checks JSONB NOT NULL, eligible BOOLEAN NOT NULL,
-                reason TEXT, PRIMARY KEY(symbol,observed_ms,version,side))""")
-            conn.execute("CREATE INDEX IF NOT EXISTS scalp_assessment_time ON scalp_assessments(observed_ms)")
-            conn.execute("""CREATE TABLE IF NOT EXISTS scalp_swing_assessments (
-                symbol TEXT NOT NULL, bar_close_ms BIGINT NOT NULL,
-                side TEXT NOT NULL, evaluated_ms BIGINT NOT NULL,
-                setup_id TEXT NOT NULL, checks JSONB NOT NULL,
-                decision TEXT NOT NULL, details JSONB NOT NULL,
-                PRIMARY KEY(symbol,bar_close_ms,side))""")
-            conn.execute("""CREATE TABLE IF NOT EXISTS scalp_decisions (
-                symbol TEXT NOT NULL, observed_ms BIGINT NOT NULL, cohort TEXT NOT NULL,
-                side TEXT NOT NULL, reason TEXT NOT NULL,
-                PRIMARY KEY(symbol,observed_ms,cohort,side))""")
-            conn.execute("CREATE INDEX IF NOT EXISTS scalp_decision_time ON scalp_decisions(observed_ms)")
-            conn.execute("""CREATE TABLE IF NOT EXISTS scalp_opportunity_events (
-                cohort TEXT NOT NULL, opportunity_id TEXT NOT NULL,
-                scan_ms BIGINT NOT NULL, stage TEXT NOT NULL,
-                symbol TEXT NOT NULL, side TEXT, strategy TEXT,
-                observed_ms BIGINT NOT NULL, reason TEXT NOT NULL,
-                details JSONB NOT NULL,
-                PRIMARY KEY(cohort,opportunity_id,scan_ms,stage))""")
-            conn.execute("""CREATE INDEX IF NOT EXISTS scalp_opportunity_scan
-                ON scalp_opportunity_events(scan_ms,cohort,stage)""")
-            conn.execute("""CREATE TABLE IF NOT EXISTS scalp_candidate_arrivals (
-                cohort TEXT NOT NULL, observed_ms BIGINT NOT NULL,
-                completed_ms BIGINT NOT NULL, symbol TEXT NOT NULL, side TEXT NOT NULL,
-                score INTEGER NOT NULL, rvol DOUBLE PRECISION NOT NULL,
-                PRIMARY KEY(cohort,observed_ms,symbol,side))""")
-            conn.execute("CREATE INDEX IF NOT EXISTS scalp_arrival_time ON scalp_candidate_arrivals(observed_ms)")
-            conn.execute("""CREATE TABLE IF NOT EXISTS scalp_confluence_alerts (
-                alert_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, side TEXT NOT NULL,
-                timeframe TEXT NOT NULL, pivot_ts BIGINT NOT NULL,
-                detected_ms BIGINT NOT NULL, delivery TEXT NOT NULL DEFAULT 'reserved')""")
-            conn.execute("CREATE INDEX IF NOT EXISTS scalp_confluence_time ON scalp_confluence_alerts(detected_ms)")
-            conn.execute("""CREATE TABLE IF NOT EXISTS scalp_price_zone_alerts (
-                alert_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, zone_low DOUBLE PRECISION NOT NULL,
-                zone_high DOUBLE PRECISION NOT NULL, detected_ms BIGINT NOT NULL,
-                delivery TEXT NOT NULL DEFAULT 'reserved')""")
-            conn.execute("CREATE INDEX IF NOT EXISTS scalp_price_zone_time ON scalp_price_zone_alerts(detected_ms)")
-            conn.execute("ALTER TABLE scalp_price_zone_alerts ADD COLUMN IF NOT EXISTS symbol TEXT")
-            conn.execute("ALTER TABLE scalp_price_zone_alerts ADD COLUMN IF NOT EXISTS alert_type TEXT NOT NULL DEFAULT 'immediate'")
-            conn.execute("CREATE INDEX IF NOT EXISTS scalp_price_zone_symbol_time ON scalp_price_zone_alerts(symbol,detected_ms)")
-            conn.execute("""CREATE TABLE IF NOT EXISTS scalp_price_zone_state (
-                symbol TEXT NOT NULL, zone_key TEXT NOT NULL, zone_low DOUBLE PRECISION NOT NULL,
-                zone_high DOUBLE PRECISION NOT NULL, atr1h DOUBLE PRECISION NOT NULL,
-                armed BOOLEAN NOT NULL DEFAULT TRUE, last_alert_ms BIGINT,
-                updated_ms BIGINT NOT NULL, PRIMARY KEY(symbol,zone_key))""")
-            conn.execute("ALTER TABLE scalp_price_zone_state ADD COLUMN IF NOT EXISTS rearm_count INTEGER NOT NULL DEFAULT 0")
-            conn.execute("ALTER TABLE scalp_price_zone_state ADD COLUMN IF NOT EXISTS observation_count BIGINT NOT NULL DEFAULT 0")
-            conn.execute("ALTER TABLE scalp_price_zone_alerts ADD COLUMN IF NOT EXISTS context_details JSONB NOT NULL DEFAULT '{}'::jsonb")
-            conn.commit()
+            from .tracker import table_exists, column_exists, index_exists, run_ddl_with_retry
+            stmts=[]
+            tables=[
+                ("scalp_standard_scans", """CREATE TABLE IF NOT EXISTS scalp_standard_scans (
+                    observed_ms BIGINT PRIMARY KEY, metrics JSONB NOT NULL)"""),
+                ("scalp_daily_reports", """CREATE TABLE IF NOT EXISTS scalp_daily_reports (
+                    report_day TEXT PRIMARY KEY, report JSONB NOT NULL,
+                    created_ms BIGINT NOT NULL, delivery TEXT NOT NULL DEFAULT 'disabled')"""),
+                ("scalp_setup_claims", """CREATE TABLE IF NOT EXISTS scalp_setup_claims (
+                    cohort TEXT NOT NULL, setup_id TEXT NOT NULL, symbol TEXT NOT NULL,
+                    claimed_ms BIGINT NOT NULL, delivery TEXT NOT NULL DEFAULT 'reserved',
+                    PRIMARY KEY(cohort,setup_id))"""),
+                ("scalp_shadow_outcomes", """CREATE TABLE IF NOT EXISTS scalp_shadow_outcomes (
+                    cohort TEXT NOT NULL, setup_id TEXT NOT NULL, trade JSONB NOT NULL,
+                    status TEXT NOT NULL, sent_at_ms BIGINT NOT NULL,
+                    PRIMARY KEY(cohort,setup_id))"""),
+                ("scalp_replay_frames", """CREATE TABLE IF NOT EXISTS scalp_replay_frames (
+                    symbol TEXT NOT NULL, observed_ms BIGINT NOT NULL,
+                    payload BYTEA NOT NULL, PRIMARY KEY(symbol,observed_ms))"""),
+                ("scalp_assessments", """CREATE TABLE IF NOT EXISTS scalp_assessments (
+                    symbol TEXT NOT NULL, observed_ms BIGINT NOT NULL, version TEXT NOT NULL,
+                    side TEXT NOT NULL, checks JSONB NOT NULL, eligible BOOLEAN NOT NULL,
+                    reason TEXT, PRIMARY KEY(symbol,observed_ms,version,side))"""),
+                ("scalp_swing_assessments", """CREATE TABLE IF NOT EXISTS scalp_swing_assessments (
+                    symbol TEXT NOT NULL, bar_close_ms BIGINT NOT NULL,
+                    side TEXT NOT NULL, evaluated_ms BIGINT NOT NULL,
+                    setup_id TEXT NOT NULL, checks JSONB NOT NULL,
+                    decision TEXT NOT NULL, details JSONB NOT NULL,
+                    PRIMARY KEY(symbol,bar_close_ms,side))"""),
+                ("scalp_decisions", """CREATE TABLE IF NOT EXISTS scalp_decisions (
+                    symbol TEXT NOT NULL, observed_ms BIGINT NOT NULL, cohort TEXT NOT NULL,
+                    side TEXT NOT NULL, reason TEXT NOT NULL,
+                    PRIMARY KEY(symbol,observed_ms,cohort,side))"""),
+                ("scalp_opportunity_events", """CREATE TABLE IF NOT EXISTS scalp_opportunity_events (
+                    cohort TEXT NOT NULL, opportunity_id TEXT NOT NULL,
+                    scan_ms BIGINT NOT NULL, stage TEXT NOT NULL,
+                    symbol TEXT NOT NULL, side TEXT, strategy TEXT,
+                    observed_ms BIGINT NOT NULL, reason TEXT NOT NULL,
+                    details JSONB NOT NULL,
+                    PRIMARY KEY(cohort,opportunity_id,scan_ms,stage))"""),
+                ("scalp_candidate_arrivals", """CREATE TABLE IF NOT EXISTS scalp_candidate_arrivals (
+                    cohort TEXT NOT NULL, observed_ms BIGINT NOT NULL,
+                    completed_ms BIGINT NOT NULL, symbol TEXT NOT NULL, side TEXT NOT NULL,
+                    score INTEGER NOT NULL, rvol DOUBLE PRECISION NOT NULL,
+                    PRIMARY KEY(cohort,observed_ms,symbol,side))"""),
+                ("scalp_confluence_alerts", """CREATE TABLE IF NOT EXISTS scalp_confluence_alerts (
+                    alert_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, side TEXT NOT NULL,
+                    timeframe TEXT NOT NULL, pivot_ts BIGINT NOT NULL,
+                    detected_ms BIGINT NOT NULL, delivery TEXT NOT NULL DEFAULT 'reserved')"""),
+                ("scalp_price_zone_alerts", """CREATE TABLE IF NOT EXISTS scalp_price_zone_alerts (
+                    alert_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, zone_low DOUBLE PRECISION NOT NULL,
+                    zone_high DOUBLE PRECISION NOT NULL, detected_ms BIGINT NOT NULL,
+                    delivery TEXT NOT NULL DEFAULT 'reserved')"""),
+                ("scalp_price_zone_state", """CREATE TABLE IF NOT EXISTS scalp_price_zone_state (
+                    symbol TEXT NOT NULL, zone_key TEXT NOT NULL, zone_low DOUBLE PRECISION NOT NULL,
+                    zone_high DOUBLE PRECISION NOT NULL, atr1h DOUBLE PRECISION NOT NULL,
+                    armed BOOLEAN NOT NULL DEFAULT TRUE, last_alert_ms BIGINT,
+                    updated_ms BIGINT NOT NULL, PRIMARY KEY(symbol,zone_key))"""),
+            ]
+            existing={name:table_exists(conn,name) for name,_ in tables}
+            for name,ddl in tables:
+                if not existing[name]:
+                    stmts.append(ddl)
+            columns=[
+                ("scalp_shadow_outcomes","tracking_attempt_ms",
+                 "ALTER TABLE scalp_shadow_outcomes ADD COLUMN IF NOT EXISTS tracking_attempt_ms BIGINT NOT NULL DEFAULT 0",False),
+                ("scalp_price_zone_alerts","symbol",
+                 "ALTER TABLE scalp_price_zone_alerts ADD COLUMN IF NOT EXISTS symbol TEXT",True),
+                ("scalp_price_zone_alerts","alert_type",
+                 "ALTER TABLE scalp_price_zone_alerts ADD COLUMN IF NOT EXISTS alert_type TEXT NOT NULL DEFAULT 'immediate'",False),
+                ("scalp_price_zone_alerts","context_details",
+                 "ALTER TABLE scalp_price_zone_alerts ADD COLUMN IF NOT EXISTS context_details JSONB NOT NULL DEFAULT '{}'::jsonb",False),
+                ("scalp_price_zone_state","rearm_count",
+                 "ALTER TABLE scalp_price_zone_state ADD COLUMN IF NOT EXISTS rearm_count INTEGER NOT NULL DEFAULT 0",False),
+                ("scalp_price_zone_state","observation_count",
+                 "ALTER TABLE scalp_price_zone_state ADD COLUMN IF NOT EXISTS observation_count BIGINT NOT NULL DEFAULT 0",False),
+            ]
+            for tbl,col,ddl,in_create in columns:
+                if in_create and not existing.get(tbl):
+                    continue
+                if not existing.get(tbl) or not column_exists(conn,tbl,col):
+                    stmts.append(ddl)
+            indexes=[
+                ("scalp_replay_frames","scalp_replay_time",
+                 "CREATE INDEX IF NOT EXISTS scalp_replay_time ON scalp_replay_frames(observed_ms)"),
+                ("scalp_signal_outcomes","scalp_outcomes_status",
+                 "CREATE INDEX IF NOT EXISTS scalp_outcomes_status ON scalp_signal_outcomes(status)"),
+                ("scalp_shadow_outcomes","scalp_shadow_status",
+                 "CREATE INDEX IF NOT EXISTS scalp_shadow_status ON scalp_shadow_outcomes(status)"),
+                ("scalp_assessments","scalp_assessment_time",
+                 "CREATE INDEX IF NOT EXISTS scalp_assessment_time ON scalp_assessments(observed_ms)"),
+                ("scalp_decisions","scalp_decision_time",
+                 "CREATE INDEX IF NOT EXISTS scalp_decision_time ON scalp_decisions(observed_ms)"),
+                ("scalp_opportunity_events","scalp_opportunity_scan",
+                 "CREATE INDEX IF NOT EXISTS scalp_opportunity_scan ON scalp_opportunity_events(scan_ms,cohort,stage)"),
+                ("scalp_candidate_arrivals","scalp_arrival_time",
+                 "CREATE INDEX IF NOT EXISTS scalp_arrival_time ON scalp_candidate_arrivals(observed_ms)"),
+                ("scalp_confluence_alerts","scalp_confluence_time",
+                 "CREATE INDEX IF NOT EXISTS scalp_confluence_time ON scalp_confluence_alerts(detected_ms)"),
+                ("scalp_price_zone_alerts","scalp_price_zone_time",
+                 "CREATE INDEX IF NOT EXISTS scalp_price_zone_time ON scalp_price_zone_alerts(detected_ms)"),
+                ("scalp_price_zone_alerts","scalp_price_zone_symbol_time",
+                 "CREATE INDEX IF NOT EXISTS scalp_price_zone_symbol_time ON scalp_price_zone_alerts(symbol,detected_ms)"),
+            ]
+            for tbl,idx,ddl in indexes:
+                if not index_exists(conn,tbl,idx):
+                    if tbl=="scalp_signal_outcomes" and not table_exists(conn,tbl):
+                        continue
+                    stmts.append(ddl)
+            run_ddl_with_retry(conn,stmts)
 
     def record_arrivals(self,cohort,observed_ms,arrivals):
         if self.conn is None or not arrivals:
@@ -346,7 +387,8 @@ class Journal:
             (symbol,zone_key,zone_low,zone_high,atr1h,armed,last_alert_ms,updated_ms)
             VALUES (%s,%s,%s,%s,%s,FALSE,%s,%s)
             ON CONFLICT(symbol,zone_key) DO UPDATE SET armed=FALSE,
-            last_alert_ms=excluded.last_alert_ms,updated_ms=excluded.updated_ms""",
+            last_alert_ms=excluded.last_alert_ms,updated_ms=excluded.updated_ms
+            WHERE excluded.updated_ms >= scalp_price_zone_state.updated_ms""",
             (symbol,zone_key,alert["low"],alert["high"],alert.get("atr1h",0),now_ms,now_ms))
         alert["event_id"]=event_id
         self.conn.commit()
@@ -528,7 +570,7 @@ class Journal:
         if commit:
             self.conn.commit()
 
-    def record_pro_idea(self, cohort, signal, now_ms, notify=False, scan_ms=None):
+    def record_pro_idea(self, cohort, signal, now_ms, notify=False, scan_ms=None, execution_version=None):
         """One transaction for pro claim, paper outcome and notification intent."""
         status="queued" if notify else "silent"
         t=paper_trade(signal,now_ms)
@@ -538,6 +580,9 @@ class Journal:
                                  research_decision_ms=now_ms,
                                  paired_latency_origin="common_research_decision",
                                  paired_latency_origin_ms=now_ms)
+        if execution_version:
+            t["journal_json"]["execution_version"]=execution_version
+            signal.journal["execution_version"]=execution_version
         key=(cohort,signal.setup_id)
         scan_ms=now_ms//300000*300000 if scan_ms is None else scan_ms
         if self.conn is None:
@@ -836,24 +881,25 @@ class Journal:
                      WHEN status='AWAITING_ENTRY' THEN 1 ELSE 2 END,
                 sent_at_ms,cohort,setup_id LIMIT 200""",ACTIVE).fetchall()
         self.conn.commit()
+        reserve=min(10.0,max(0.0,budget_seconds*0.25))
         deadline=time.monotonic()+budget_seconds
-        agg_loader=bounded_agg_loader(client,deadline)
+        agg_loader=bounded_agg_loader(client,deadline,reserve_seconds=reserve)
         history=TrackingHistory(client)
         for cohort,setup,t in rows:
-            if time.monotonic()+10>=deadline:
+            if time.monotonic()+reserve>=deadline:
                 break
             try:
                 self.conn.execute("UPDATE scalp_shadow_outcomes SET tracking_attempt_ms=%s WHERE cohort=%s AND setup_id=%s",
                                   (now_ms,cohort,setup))
                 self.conn.commit()
-                t=catch_up(t,client,now_ms,agg_loader=agg_loader,deadline=deadline,history=history)
+                t=catch_up(t,client,now_ms,agg_loader=agg_loader,deadline=deadline,history=history,reserve_seconds=reserve)
                 # Price progress must survive a funding endpoint failure.
                 self.conn.execute("UPDATE scalp_shadow_outcomes SET trade=%s::jsonb,status=%s WHERE cohort=%s AND setup_id=%s",
                                   (json.dumps(t),t["status"],cohort,setup))
                 self.conn.commit()
-                if time.monotonic()<deadline-10:
+                if time.monotonic()+reserve<deadline:
                     funding(t,client,now_ms)
-                if time.monotonic()<deadline-10:
+                if time.monotonic()+reserve<deadline:
                     from .pro_experiments import update_markouts
                     update_markouts(t,client,now_ms)
                 self.conn.execute("UPDATE scalp_shadow_outcomes SET trade=%s::jsonb,status=%s WHERE cohort=%s AND setup_id=%s",
@@ -868,7 +914,8 @@ class Journal:
         if self.conn is None:
             return
         rows=self.conn.execute("SELECT "+",".join(COLUMNS)+" FROM scalp_signal_outcomes "
-            "WHERE status NOT IN (%s,%s,%s) AND journal_json->>'costs_complete'='false' ORDER BY sent_at_ms LIMIT 50",ACTIVE).fetchall()
+            "WHERE status NOT IN (%s,%s,%s) AND journal_json->>'costs_complete'='false' "
+            "ORDER BY tracking_attempt_ms ASC, sent_at_ms ASC LIMIT 50",ACTIVE).fetchall()
         self.conn.commit()
         deadline=time.monotonic()+budget_seconds
         for row in rows:
@@ -876,6 +923,9 @@ class Journal:
                 break
             t=dict(zip(COLUMNS,row))
             try:
+                self.conn.execute("UPDATE scalp_signal_outcomes SET tracking_attempt_ms=%s WHERE id=%s",
+                                  (now_ms,t["id"]))
+                self.conn.commit()
                 funding(t,client,now_ms)
                 _persist(self.conn,t)
             except Exception as exc:
@@ -889,7 +939,12 @@ class Journal:
         # Bounded deletions avoid long transactions after downtime.
         for table in ("scalp_replay_frames","scalp_assessments","scalp_decisions","scalp_candidate_arrivals","scalp_standard_scans"):
             self.conn.execute(f"DELETE FROM {table} WHERE ctid IN (SELECT ctid FROM {table} WHERE observed_ms<%s LIMIT 10000)",(cutoff,))
-        self.conn.execute("DELETE FROM scalp_setup_claims WHERE claimed_ms<%s AND (delivery='sent' OR cohort<>'primary')",(cutoff,))
+        self.conn.execute("""DELETE FROM scalp_setup_claims WHERE ctid IN (
+            SELECT ctid FROM scalp_setup_claims
+            WHERE claimed_ms<%s AND delivery IN ('sent','silent','failed','filtered') LIMIT 10000)""",(cutoff,))
+        self.conn.execute("""DELETE FROM scalp_opportunity_events WHERE ctid IN (
+            SELECT ctid FROM scalp_opportunity_events
+            WHERE stage<>'recorded' AND scan_ms<%s LIMIT 10000)""",(cutoff,))
         self.conn.execute("DELETE FROM scalp_confluence_alerts WHERE ctid IN (SELECT ctid FROM scalp_confluence_alerts WHERE detected_ms<%s LIMIT 10000)",(cutoff,))
         self.conn.execute("DELETE FROM scalp_price_zone_alerts WHERE ctid IN (SELECT ctid FROM scalp_price_zone_alerts WHERE detected_ms<%s LIMIT 10000)",(cutoff,))
         # Compact paired exit experiments; primary, score-study and pro-shadow histories stay.

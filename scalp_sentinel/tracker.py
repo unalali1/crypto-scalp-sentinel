@@ -45,27 +45,128 @@ DDL = """CREATE TABLE IF NOT EXISTS scalp_signal_outcomes (
 )"""
 
 
+def table_exists(conn, table):
+    return conn.execute(
+        "SELECT 1 FROM information_schema.tables "
+        "WHERE table_schema = current_schema() AND table_name = %s",
+        (table,),
+    ).fetchone() is not None
+
+
+def column_exists(conn, table, column):
+    return conn.execute(
+        "SELECT 1 FROM information_schema.columns "
+        "WHERE table_schema = current_schema() AND table_name = %s AND column_name = %s",
+        (table, column),
+    ).fetchone() is not None
+
+
+def constraint_exists(conn, table, constraint):
+    return conn.execute(
+        "SELECT 1 FROM pg_constraint c "
+        "JOIN pg_class t ON t.oid = c.conrelid "
+        "JOIN pg_namespace n ON n.oid = t.relnamespace "
+        "WHERE n.nspname = current_schema() AND t.relname = %s AND c.conname = %s",
+        (table, constraint),
+    ).fetchone() is not None
+
+
+def index_exists(conn, table, index):
+    return conn.execute(
+        "SELECT 1 FROM pg_indexes "
+        "WHERE schemaname = current_schema() AND tablename = %s AND indexname = %s",
+        (table, index),
+    ).fetchone() is not None
+
+
+def view_ready(conn, view, required_columns=()):
+    row = conn.execute(
+        "SELECT 1 FROM pg_views WHERE schemaname = current_schema() AND viewname = %s",
+        (view,),
+    ).fetchone()
+    if row is None:
+        return False
+    if not required_columns:
+        return True
+    cols = {
+        r[0] for r in conn.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND table_name = %s",
+            (view,),
+        ).fetchall()
+    }
+    return set(required_columns).issubset(cols)
+
+
+def run_ddl_with_retry(conn, statements, max_attempts=3, lock_timeout_ms=3000, statement_timeout_ms=15000):
+    """Execute additive DDL in a lock-bounded transaction with LockNotAvailable retries."""
+    if not statements:
+        conn.commit()
+        return 0
+    import random
+    try:
+        from psycopg.errors import LockNotAvailable
+    except ImportError:
+        LockNotAvailable = ()
+    conn.commit()
+    for attempt in range(1, max_attempts + 1):
+        try:
+            conn.execute(f"SET LOCAL lock_timeout = '{int(lock_timeout_ms)}ms'")
+            conn.execute(f"SET LOCAL statement_timeout = '{int(statement_timeout_ms)}ms'")
+            for stmt in statements:
+                conn.execute(stmt)
+            conn.commit()
+            return len(statements)
+        except LockNotAvailable:
+            conn.rollback()
+            if attempt >= max_attempts:
+                raise
+            time.sleep(random.uniform(0.5, 1.5))
+        except Exception:
+            conn.rollback()
+            raise
+
+
+PERF_VIEW_COLUMNS = (
+    "id", "symbol", "side", "signal_ts", "sent_at_ms", "score",
+    "entry_price", "stop_price", "tp1_price", "tp2_price",
+    "status", "filled_at_ms", "tp1_at_ms", "tp2_at_ms", "stop_at_ms",
+    "tp1_success", "tp2_success", "finished_at_ms", "updated_at", "strategy_version",
+)
+
+
 def init_db(conn):
-    conn.execute(DDL)
-    conn.execute("ALTER TABLE scalp_signal_outcomes ADD COLUMN IF NOT EXISTS strategy_version TEXT NOT NULL DEFAULT 'v1'")
-    conn.execute("ALTER TABLE scalp_signal_outcomes ADD COLUMN IF NOT EXISTS journal_json JSONB NOT NULL DEFAULT '{}'")
-    conn.execute("ALTER TABLE scalp_signal_outcomes ADD COLUMN IF NOT EXISTS tracking_attempt_ms BIGINT NOT NULL DEFAULT 0")
+    statements = []
+    has_table = table_exists(conn, "scalp_signal_outcomes")
+    if not has_table:
+        statements.append(DDL)
+    if not has_table or not column_exists(conn, "scalp_signal_outcomes", "strategy_version"):
+        if has_table:
+            statements.append("ALTER TABLE scalp_signal_outcomes ADD COLUMN IF NOT EXISTS strategy_version TEXT NOT NULL DEFAULT 'v1'")
+    if not has_table or not column_exists(conn, "scalp_signal_outcomes", "journal_json"):
+        if has_table:
+            statements.append("ALTER TABLE scalp_signal_outcomes ADD COLUMN IF NOT EXISTS journal_json JSONB NOT NULL DEFAULT '{}'")
+    if not column_exists(conn, "scalp_signal_outcomes", "tracking_attempt_ms"):
+        statements.append("ALTER TABLE scalp_signal_outcomes ADD COLUMN IF NOT EXISTS tracking_attempt_ms BIGINT NOT NULL DEFAULT 0")
     # Independent standard strategies may recommend the same symbol/side/bar.
     # Install the wider key before removing the old restriction, in one
     # transaction; existing outcomes and their IDs are preserved.
-    conn.execute("""CREATE UNIQUE INDEX IF NOT EXISTS scalp_outcomes_setup_key
-        ON scalp_signal_outcomes(symbol,side,signal_ts,strategy_version)""")
-    conn.execute("""ALTER TABLE scalp_signal_outcomes DROP CONSTRAINT IF EXISTS
-        scalp_signal_outcomes_symbol_side_signal_ts_key""")
-    conn.execute("""CREATE OR REPLACE VIEW scalp_signal_performance AS
-        SELECT id, symbol, side, signal_ts, sent_at_ms, score,
-               entry_price, stop_price, tp1_price, tp2_price,
-               status, filled_at_ms, tp1_at_ms, tp2_at_ms, stop_at_ms,
-               (tp1_at_ms IS NOT NULL) AS tp1_success,
-               (tp2_at_ms IS NOT NULL) AS tp2_success,
-               finished_at_ms, updated_at, strategy_version
-        FROM scalp_signal_outcomes""")
-    conn.commit()
+    if has_table and not index_exists(conn, "scalp_signal_outcomes", "scalp_outcomes_setup_key"):
+        statements.append("""CREATE UNIQUE INDEX IF NOT EXISTS scalp_outcomes_setup_key
+            ON scalp_signal_outcomes(symbol,side,signal_ts,strategy_version)""")
+    if has_table and constraint_exists(conn, "scalp_signal_outcomes", "scalp_signal_outcomes_symbol_side_signal_ts_key"):
+        statements.append("""ALTER TABLE scalp_signal_outcomes DROP CONSTRAINT IF EXISTS
+            scalp_signal_outcomes_symbol_side_signal_ts_key""")
+    if not view_ready(conn, "scalp_signal_performance", PERF_VIEW_COLUMNS):
+        statements.append("""CREATE OR REPLACE VIEW scalp_signal_performance AS
+            SELECT id, symbol, side, signal_ts, sent_at_ms, score,
+                   entry_price, stop_price, tp1_price, tp2_price,
+                   status, filled_at_ms, tp1_at_ms, tp2_at_ms, stop_at_ms,
+                   (tp1_at_ms IS NOT NULL) AS tp1_success,
+                   (tp2_at_ms IS NOT NULL) AS tp2_success,
+                   finished_at_ms, updated_at, strategy_version
+            FROM scalp_signal_outcomes""")
+    return run_ddl_with_retry(conn, statements)
 
 
 def record_sent(conn, signal, sent_at_ms):
@@ -132,7 +233,7 @@ def advance_trade(trade, candles, agg_loader=None):
     entry, stop = trade["entry_price"], trade["stop_price"]
     tp1, tp2 = trade["tp1_price"], trade["tp2_price"]
     expected = trade["last_checked_ms"] + MINUTE
-    for candle in candles:
+    for idx, candle in enumerate(candles):
         opened = int(candle[0])
         if opened != expected:
             raise ValueError(f"noncontiguous 1m candles, expected {expected}, got {opened}")
@@ -155,7 +256,8 @@ def advance_trade(trade, candles, agg_loader=None):
                 from .engine import price_round
                 fill=price_round(opening*(1+sign*(policy['spread_bps']/2+policy['slippage_bps'])/10000),
                                  policy['tick_size'],up=sign==1)
-                if not policy['price_min'] <= fill <= policy['price_max'] or sign*(fill-stop)<=0 or sign*(tp1-fill)<=0:
+                if (sign*(opening-stop)<=0 or not policy['price_min'] <= fill <= policy['price_max']
+                        or sign*(fill-stop)<=0 or sign*(tp1-fill)<=0):
                     trade.update(status='NO_ENTRY',finished_at_ms=opened,last_checked_ms=opened)
                     policy.update(net_r_low=None,net_r_high=None,costs_complete=True)
                     break
@@ -177,8 +279,14 @@ def advance_trade(trade, candles, agg_loader=None):
             elif limit_reached:
                 # Entry was reached; only subsequent candles can establish a
                 # defensible stop or target when the entry is intrabar.
-                if ((high >= stop if short else low <= stop)
-                        or (low <= tp1 if short else high >= tp1)):
+                stop_hit_entry = high >= stop if short else low <= stop
+                tp1_hit_entry = low <= tp1 if short else high >= tp1
+                if stop_hit_entry or tp1_hit_entry:
+                    if (policy.get('cost_model') == 'paper-v2'
+                            and policy.get('entry_mode') == 'passive_limit'
+                            and tp1_hit_entry and not stop_hit_entry):
+                        policy["execution_version"] = VERSION
+                        return advance_paths(trade, candles[idx:], agg_loader=agg_loader)
                     trade["status"] = "AMBIGUOUS_ENTRY"
                     trade["finished_at_ms"] = opened
                     if policy.get('cost_model')=='paper-v2':
@@ -315,12 +423,12 @@ def advance_trade(trade, candles, agg_loader=None):
     return trade
 
 
-def bounded_agg_loader(client, deadline=None, max_requests=2):
+def bounded_agg_loader(client, deadline=None, max_requests=2, reserve_seconds=10.0):
     """Bound costly aggregate requests per tracking cycle; fall back to OHLC."""
     remaining=max_requests
     def load(symbol, ts):
         nonlocal remaining
-        if remaining<=0 or (deadline is not None and time.monotonic()+10>=deadline):
+        if remaining<=0 or (deadline is not None and time.monotonic()+reserve_seconds>=deadline):
             return None
         remaining-=1
         return client.get("/fapi/v1/aggTrades",symbol=symbol,startTime=ts,
@@ -406,8 +514,9 @@ def track_signals(database_url, client, now_ms=None, initialize=True, budget_sec
             " ORDER BY tracking_attempt_ms ASC, CASE WHEN status='AWAITING_ENTRY' THEN 1 ELSE 0 END, last_checked_ms ASC, id ASC LIMIT 200", ACTIVE,
         ).fetchall()
         resolved = 0
+        reserve = min(10.0, max(0.0, budget_seconds * 0.25))
         deadline=time.monotonic()+budget_seconds
-        agg_loader=bounded_agg_loader(client,deadline)
+        agg_loader=bounded_agg_loader(client,deadline,reserve_seconds=reserve)
         history=TrackingHistory(client)
         for row in rows:
             if time.monotonic()>=deadline:
@@ -417,7 +526,7 @@ def track_signals(database_url, client, now_ms=None, initialize=True, budget_sec
                 conn.execute("UPDATE scalp_signal_outcomes SET tracking_attempt_ms=%s WHERE id=%s",(now_ms,trade["id"]))
                 conn.commit()
                 for _ in range(2):  # bounded work per signal; next cron resumes
-                    if time.monotonic()+10>=deadline:
+                    if time.monotonic()+reserve>=deadline:
                         break
                     start = trade["last_checked_ms"] + MINUTE
                     if start > last_closed_open or trade["status"] not in ACTIVE:

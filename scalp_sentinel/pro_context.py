@@ -12,10 +12,17 @@ def closed_history(rows, duration, asof, minimum):
         return False
     try:
         opens=[int(r[0]) for r in rows]
-        return (opens[-1]==asof//duration*duration-duration
+        if not (opens[-1]==asof//duration*duration-duration
                 and all(b-a==duration for a,b in zip(opens,opens[1:]))
                 and all(int(r[6])+1==o+duration and o+duration<=asof
-                        and o%duration==0 for o,r in zip(opens,rows)))
+                        and o%duration==0 for o,r in zip(opens,rows))):
+            return False
+        for r in rows:
+            o,h,l,c,v=(float(r[1]),float(r[2]),float(r[3]),float(r[4]),float(r[5]))
+            if (not all(isfinite(x) for x in (o,h,l,c,v))
+                    or l<=0 or v<0 or not l<=min(o,c)<=max(o,c)<=h):
+                return False
+        return True
     except (TypeError,ValueError,IndexError,OverflowError):
         return False
 
