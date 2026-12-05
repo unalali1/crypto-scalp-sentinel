@@ -54,6 +54,8 @@ class Config:
     primary_notifications_paused: bool = False
     standard_pro_shadow: bool = True
     standard_pro_v2_shadow: bool = True
+    telegram_muted: bool = False
+    sfp_research_enabled: bool = False
     pro_telegram_enabled: bool = False
     pro_telegram_cohort: str = "standard-pro-v2"
     pro_max_cost_r: float = 0.25
@@ -153,6 +155,8 @@ class Config:
             primary_notifications_paused=bool_env("PRIMARY_NOTIFICATIONS_PAUSED", False),
             standard_pro_shadow=bool_env("STANDARD_PRO_SHADOW", True),
             standard_pro_v2_shadow=bool_env("STANDARD_PRO_V2_SHADOW", True),
+            telegram_muted=bool_env("TELEGRAM_MUTED", False),
+            sfp_research_enabled=bool_env("SFP_RESEARCH_ENABLED", False),
             pro_telegram_enabled=bool_env("PRO_TELEGRAM_ENABLED", False),
             pro_telegram_cohort=os.getenv("PRO_TELEGRAM_COHORT", "standard-pro-v2").strip(),
             pro_max_cost_r=float(os.getenv("PRO_MAX_COST_R", .25)),

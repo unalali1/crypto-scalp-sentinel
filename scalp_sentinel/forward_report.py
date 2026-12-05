@@ -186,6 +186,29 @@ def format_digest(day, report):
     return '\n'.join(lines)[:3900]
 
 
+def sfp_study_summary(trades, start_ms, end_ms):
+    counts={}
+    for trade in trades:
+        key=trade["cohort"]
+        p=trade["journal_json"]
+        c=counts.setdefault(key,dict(ideas=0, veto=0, no_fill=0, resolved=0,
+                                     pending=0, net_total=0.0, filled=0))
+        c["ideas"]+=1
+        c["filled"]+=trade.get("filled_at_ms") is not None
+        if trade["status"] in ("INVALIDATED","NO_ENTRY"):
+            c["veto" if p.get("policy_veto") else "no_fill"]+=1
+        elif p.get("costs_complete") and p.get("net_r_low") is not None:
+            c["resolved"]+=1
+            c["net_total"]+=p["net_r_low"]
+        else:
+            c["pending"]+=1
+    for c in counts.values():
+        n=c["ideas"]-c["pending"]
+        c["net_r_low_per_decided_idea"]=round(c.pop("net_total")/n,6) if n else None
+        c.pop("net_total",None)
+    return dict(start_ms=start_ms,end_ms=end_ms,paper_only=True,arms=counts)
+
+
 def maintain_reports(runner, now_ms):
     conn=runner.journal.conn
     if conn is None:
@@ -200,6 +223,14 @@ def maintain_reports(runner, now_ms):
         if report.get('pro_v1_diagnostics'):
             log.info('standard_pro_v1_diagnostics %s',json.dumps(report['pro_v1_diagnostics'],ensure_ascii=False))
         log.info('standard_score_study %s',json.dumps(read_score_study(conn,now_ms,runner.cfg.standard_min_score),ensure_ascii=False))
+        if getattr(runner.cfg,'sfp_research_enabled',False):
+            start_ms=now_ms-7*86400000
+            rows=conn.execute("""SELECT trade FROM scalp_shadow_outcomes
+                WHERE cohort LIKE 'standard-pro-sfp-study-v1-%%'
+                AND sent_at_ms >= %s AND sent_at_ms < %s""",(start_ms,now_ms)).fetchall()
+            conn.commit()
+            trades=[row[0] for row in rows]
+            log.info('sfp_paired_7d %s',json.dumps(sfp_study_summary(trades,start_ms,now_ms),ensure_ascii=False))
         runner.last_report=now_ms//3600000
     local=datetime.fromtimestamp(now_ms/1000,tz=ZoneInfo(runner.cfg.timezone))
     if local.hour >= runner.cfg.daily_summary_hour:
@@ -211,11 +242,12 @@ def maintain_reports(runner, now_ms):
         if existing is None:
             report=read_window(conn,int(start.timestamp()*1000),int(end.timestamp()*1000),runner.cfg.standard_min_score)
             report['score_study']=read_score_study(conn,now_ms,runner.cfg.standard_min_score)
-            status='reserved' if runner.cfg.daily_summary_enabled else 'disabled'
+            notify=runner.cfg.daily_summary_enabled and not getattr(runner.cfg,'telegram_muted',False)
+            status='reserved' if notify else 'disabled'
             row=conn.execute('''INSERT INTO scalp_daily_reports VALUES (%s,%s::jsonb,%s,%s)
                 ON CONFLICT DO NOTHING RETURNING report_day''',(day,json.dumps(report),now_ms,status)).fetchone()
             conn.commit()
-            if row and runner.cfg.daily_summary_enabled:
+            if row and notify:
                 try:
                     send_telegram(runner.cfg.telegram_token,runner.cfg.telegram_chat_id,format_digest(day,report))
                     status='sent'

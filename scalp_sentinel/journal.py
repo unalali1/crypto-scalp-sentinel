@@ -404,6 +404,33 @@ class Journal:
             ON CONFLICT DO NOTHING""",(cohort,signal.setup_id,json.dumps(t),t["status"],now_ms))
         self.conn.commit()
 
+    def add_sfp_research_arms(self, arms, now_ms):
+        """Write all related variants in one transaction; vetoes count as no entry."""
+        from .sfp_research import ARM_NAMES, PREFIX
+        if tuple(c for c, _, _ in arms) != tuple(PREFIX + a for a in ARM_NAMES):
+            raise ValueError("invalid SFP research arm set")
+        setup = arms[0][1].setup_id
+        trades = []
+        for cohort, signal, allowed in arms:
+            if signal.setup_id != setup:
+                raise ValueError("unmatched SFP research arm")
+            trade = paper_trade(signal, now_ms)
+            trade.update(cohort=cohort, strategy_version=cohort)
+            if not allowed:
+                trade.update(status="INVALIDATED", finished_at_ms=now_ms)
+                trade["journal_json"].update(costs_complete=True)
+            trades.append((cohort, trade))
+        if self.conn is None:
+            if (PREFIX, setup) not in self.memory_setups:
+                self.memory_setups.add((PREFIX, setup))
+                self.memory_trades.extend(t for _, t in trades)
+            return
+        with self.conn.transaction():
+            for cohort, t in trades:
+                self.conn.execute("""INSERT INTO scalp_shadow_outcomes
+                    (cohort,setup_id,trade,status,sent_at_ms) VALUES (%s,%s,%s::jsonb,%s,%s)
+                    ON CONFLICT DO NOTHING""",(cohort,setup,json.dumps(t),t["status"],now_ms))
+
     def add_swing_shadow(self, signal, now_ms):
         """Atomically deduplicate and persist a paper swing; never sends alerts."""
         cohort="swing-shadow"

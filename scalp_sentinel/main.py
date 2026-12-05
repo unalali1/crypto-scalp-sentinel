@@ -20,6 +20,7 @@ from .price_zones import (detect_price_zones, nearby_zone_alert,
                            format_price_zone_digest, current_price)
 from .storage import Cooldowns
 from .tracker import track_signals
+from .sfp_research import make_arms
 from .standard import assess as assess_standard
 from .standard_quality import enhanced, rank
 from .standard_shadow_pro import PRO_COHORT, assess_pro, select_pro_candidates
@@ -481,7 +482,7 @@ class Runner:
             self.journal.add_shadow(PRO_COHORT,sig,decision_ms)
             recorded+=1
             tg_cohort=getattr(self.cfg,'pro_telegram_cohort','standard-pro-v2')
-            if getattr(self.cfg,'pro_telegram_enabled',False) and tg_cohort in (PRO_COHORT,'both') and not self.cfg.dry_run:
+            if not getattr(self.cfg,'telegram_muted',False) and getattr(self.cfg,'pro_telegram_enabled',False) and tg_cohort in (PRO_COHORT,'both') and not self.cfg.dry_run:
                 try:
                     send_telegram(self.cfg.telegram_token,self.cfg.telegram_chat_id,
                                   format_pro_signal(sig,self.cfg.timezone))
@@ -567,12 +568,23 @@ class Runner:
             sig.journal.update(shadow_only=True,notification_policy='pro-shadow-v2')
             self.journal.add_shadow(PRO_V2_COHORT,sig,decision_ms)
             recorded+=1
-            if getattr(self.cfg,'pro_telegram_enabled',False) and tg_cohort in (PRO_V2_COHORT,'both') and not self.cfg.dry_run:
+            if not getattr(self.cfg,'telegram_muted',False) and getattr(self.cfg,'pro_telegram_enabled',False) and tg_cohort in (PRO_V2_COHORT,'both') and not self.cfg.dry_run:
                 try:
                     send_telegram(self.cfg.telegram_token,self.cfg.telegram_chat_id,
                                   format_pro_signal(sig,self.cfg.timezone))
                 except Exception as exc:
                     log.warning('pro_shadow_telegram_failed cohort=%s symbol=%s kind=%s',PRO_V2_COHORT,sig.symbol,type(exc).__name__)
+            if (getattr(self.cfg,"sfp_research_enabled",False) and not self.cfg.dry_run
+                    and sig.strategy_version == "pro-sfp-v2"):
+                try:
+                    fresh = self.client.get("/fapi/v1/ticker/bookTicker",symbol=sig.symbol)
+                    research_ms = int(time.time()*1000)
+                    arms, why = make_arms(sig,self.snapshots[sig.symbol],fresh,research_ms,self.cfg)
+                    if arms:
+                        self.journal.add_sfp_research_arms(arms,research_ms)
+                    log.info("sfp_study symbol=%s result=%s arms=%d",sig.symbol,why or "recorded",len(arms))
+                except Exception as exc:
+                    log.warning("sfp_study_failed symbol=%s kind=%s",sig.symbol,type(exc).__name__)
             log.info('pro_shadow_recorded cohort=%s symbol=%s side=%s setup=%s quality=%.2f cost_r=%.3f regime=%s rs_bps=%.1f mtf=%s session=%s',
                      PRO_V2_COHORT,sig.symbol,sig.side,sig.strategy_version,
                      getattr(sig,'quality_score',0.0),sig.journal.get('estimated_cost_r',0.0),
@@ -592,6 +604,8 @@ class Runner:
 
     def proximity_context_tick(self, symbols, now_ms):
         """Alert in advance when live price approaches a 4h or 1d confluence zone."""
+        if getattr(getattr(self,"cfg",None),"telegram_muted",False):
+            return 0
         if not hasattr(self.client, 'context_candles'):
             return 0
         alerts = []
@@ -638,6 +652,8 @@ class Runner:
 
     def long_context_tick(self,symbols,now_ms):
         """Sample 4h/daily context at UTC close +5m, retrying delayed data."""
+        if getattr(getattr(self,"cfg",None),"telegram_muted",False):
+            return 0
         for tf,duration in (("4h",14400000),("1d",86400000)):
             bucket=now_ms//duration
             if (not 300000 <= now_ms%duration < 1200000
@@ -666,6 +682,8 @@ class Runner:
 
     def deliver_confluences(self,alerts,now_ms):
         """Batch context observations; never create paper trades."""
+        if getattr(getattr(self,"cfg",None),"telegram_muted",False):
+            return 0
         sent=0
         claimed=[]
         for alert in alerts:
@@ -700,6 +718,8 @@ class Runner:
 
     def deliver_price_zones(self,alerts,now_ms):
         """Throttle strong zone alerts and batch standalone Fib levels every 15 minutes."""
+        if getattr(getattr(self,"cfg",None),"telegram_muted",False):
+            return 0
         sent=0
         immediate=sorted((a for a in alerts if a.get("strength")!="digest"),
                          key=lambda a:(-len(a["sources"]),a["distance"]))
@@ -772,7 +792,7 @@ class Runner:
             else:
                 self.journal.decision(s,cohort,stamp,reason)
         delivery_started_ms=int(time.time()*1000)
-        if cohort=='primary' and getattr(cfg,'primary_notifications_paused',False):
+        if cohort=='primary' and (getattr(cfg,'primary_notifications_paused',False) or getattr(cfg,'telegram_muted',False)):
             for candidate in signals:
                 record_decision(candidate,delivery_started_ms,'primary_paused')
             if signals:
@@ -902,6 +922,7 @@ def main():
                      cfg.standard_enhanced,cfg.regime_filter_mode,cfg.primary_notifications_paused,cfg.standard_pro_shadow,
                      cfg.standard_pro_v2_shadow,cfg.pro_telegram_enabled,cfg.pro_telegram_cohort,
                      cfg.risk_per_trade_pct,cfg.max_hold_minutes,cfg.daily_summary_enabled,cfg.daily_summary_hour,cfg.timezone)
+            log.info("shadow_policy telegram_muted=%s sfp_research=%s paper_only=true", cfg.telegram_muted, cfg.sfp_research_enabled)
         failures=0
         while not stop.is_set():
             started=time.time()

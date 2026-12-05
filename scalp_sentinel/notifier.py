@@ -1,4 +1,5 @@
 """Telegram paper signal delivery. Never log credentials."""
+import os
 from datetime import datetime, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
@@ -153,6 +154,8 @@ def format_pro_signal(s, tz):
 
 
 def send_telegram(token, chat_id, message):
+    if os.getenv("TELEGRAM_MUTED", "").lower() in {"true", "1", "yes", "on"}:
+        raise RuntimeError("Telegram disabled by shadow policy")
     try:
         response = requests.post(
             f"https://api.telegram.org/bot{token}/sendMessage",

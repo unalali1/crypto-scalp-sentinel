@@ -148,17 +148,19 @@ def advance_trade(trade, candles):
                 state='OPEN'
         limit_reached=touched(low,high,entry) or (
             policy.get('entry_mode')=='passive_limit' and (low>entry if short else high<entry))
+        research = policy.get("research_execution_version") == "sfp-study-v1"
+        executable_limit = limit_reached and (not policy.get('fill_penetration') or
+            (high >= entry+policy['fill_penetration'] if short else low <= entry-policy['fill_penetration']))
         if state == "AWAITING_ENTRY":
             if opened >= entry_deadline or (policy.get("cost_model") and opened+MINUTE>entry_deadline):
                 trade["status"] = "NO_ENTRY"
                 trade["finished_at_ms"] = opened
             elif modern and ((high >= stop if short else low <= stop) or
                              (policy.get("invalidate_target_before_entry", False)
-                              and (low <= tp1 if short else high >= tp1))) and not limit_reached:
+                              and (low <= tp1 if short else high >= tp1))) and not (executable_limit if research else limit_reached):
                 trade["status"] = "INVALIDATED"
                 trade["finished_at_ms"] = opened
-            elif limit_reached and (not policy.get('fill_penetration') or
-                  (high >= entry+policy['fill_penetration'] if short else low <= entry-policy['fill_penetration'])):
+            elif executable_limit:
                 # Entry was reached; only subsequent candles can establish a
                 # defensible stop or target when the entry is intrabar.
                 if ((high >= stop if short else low <= stop)
@@ -234,7 +236,8 @@ def advance_trade(trade, candles):
                         if policy.get("cost_model") and opening>0:
                             policy["exit_price"] = max(opening,effective_stop) if short else min(opening,effective_stop)
         trade["last_checked_ms"] = opened
-        if trade.get("filled_at_ms") is not None:
+        if (trade.get("filled_at_ms") is not None and
+                (not research or (opened > trade["filled_at_ms"] and "TIMEOUT" not in trade["status"]))):
             sign = -1 if short else 1
             risk = abs(entry - stop)
             if risk:
